@@ -148,14 +148,22 @@ class BufferManagerStatsCollector {
   void OnReadFutureConsumed(const BlockMemory& memory);
   void OnReadCompleted(const BlockMemory& memory, const SpillReadResult& read);
   void OnSpillStarted(const BlockMemory& memory);
+  void OnDirectSpillStarted(const BlockMemory& memory);
   void OnSpillRolledBack(const BlockMemory& memory);
   void OnSpillCompleted(
+      const BlockMemory& memory,
+      const SpillWriteResult& write);
+  void OnDirectSpillCompleted(
       const BlockMemory& memory,
       const SpillWriteResult& write);
   void OnCleanResidentDiscarded(const BlockMemory& memory);
   void OnBlockMemoryDestroy(const BlockMemory& memory) noexcept;
 
  private:
+  void RecordSpillCompleted(
+      const BlockMemory& memory,
+      const SpillWriteResult& write,
+      bool recordTagReclaimed);
   BufferManagerTagStats& MutableTagStats(MemoryTag tag);
 
   BufferManagerStats stats_;

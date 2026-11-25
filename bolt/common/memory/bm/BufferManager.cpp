@@ -26,6 +26,7 @@
 #include "bolt/common/memory/bm/SpillCandidateProvider.h"
 #include "bolt/common/memory/bm/SpillStore.h"
 #include "bolt/common/memory/bm/SpillWriteDriver.h"
+#include "bolt/common/memory/bm/SpillWriteSession.h"
 #include "bolt/common/memory/bm/compress/CompressionAlgorithm.h"
 
 #include <glog/logging.h>
@@ -252,6 +253,21 @@ void BufferManager::SpillBlocks(
     std::span<const std::shared_ptr<BlockHandle>> blocks) {
   auto driver = MakeSpillWriteDriver();
   driver.Spill(0, MakeBlockHandleSpillCandidateProvider(blocks));
+}
+
+SpillWriteSession BufferManager::OpenSpillWriter(MemoryTag tag) {
+  return OpenSpillWriter(tag, defaultAllocationPool());
+}
+
+SpillWriteSession BufferManager::OpenSpillWriter(
+    MemoryTag tag,
+    const std::shared_ptr<MemoryPool>& allocationPool) {
+  return SpillWriteSession::Create(
+      shared_from_this(),
+      tag,
+      allocationPool,
+      config_.maxReclaimWriteInflight,
+      config_.writePriority);
 }
 
 bool BufferManager::HasSpillBacking(

@@ -352,6 +352,18 @@ void BufferManagerStatsCollector::OnSpillStarted(const BlockMemory& memory) {
   tagStats.spillingBytes += memory.size;
 }
 
+void BufferManagerStatsCollector::OnDirectSpillStarted(
+    const BlockMemory& memory) {
+  ++stats_.allocatedBlocks;
+  ++stats_.liveBlocks;
+  stats_.spillingBytes += memory.size;
+
+  auto& tagStats = MutableTagStats(memory.tag);
+  ++tagStats.allocatedBlocks;
+  ++tagStats.liveBlocks;
+  tagStats.spillingBytes += memory.size;
+}
+
 void BufferManagerStatsCollector::OnSpillRolledBack(const BlockMemory& memory) {
   SubtractOrSaturate(
       stats_.spillingBytes, memory.size, "spillingBytes", memory);
@@ -367,6 +379,19 @@ void BufferManagerStatsCollector::OnSpillRolledBack(const BlockMemory& memory) {
 void BufferManagerStatsCollector::OnSpillCompleted(
     const BlockMemory& memory,
     const SpillWriteResult& write) {
+  RecordSpillCompleted(memory, write, true);
+}
+
+void BufferManagerStatsCollector::OnDirectSpillCompleted(
+    const BlockMemory& memory,
+    const SpillWriteResult& write) {
+  RecordSpillCompleted(memory, write, false);
+}
+
+void BufferManagerStatsCollector::RecordSpillCompleted(
+    const BlockMemory& memory,
+    const SpillWriteResult& write,
+    bool recordTagReclaimed) {
   stats_.spillPhysicalWriteBytes += write.physicalBytes;
   stats_.spillCompressionTimeUs += write.compressionTimeUs;
   stats_.spillWriteFutureWaitTimeUs += write.futureWaitTimeUs;
@@ -407,7 +432,9 @@ void BufferManagerStatsCollector::OnSpillCompleted(
   SubtractOrSaturate(
       tagStats.spillingBytes, memory.size, "tag.spillingBytes", memory);
   tagStats.spilledBytes += memory.size;
-  tagStats.reclaimedBytes += memory.size;
+  if (recordTagReclaimed) {
+    tagStats.reclaimedBytes += memory.size;
+  }
   ++tagStats.spillWriteCount;
 }
 

@@ -29,6 +29,7 @@ bolt_add_library(
   SpillCandidateProvider.cpp
   SpillWriteDriver.cpp
   SpillStore.cpp
+  SpillWriteSession.cpp
 )
 
 target_compile_features(bolt_memory_bm PUBLIC cxx_std_20)

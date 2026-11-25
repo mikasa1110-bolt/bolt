@@ -27,6 +27,7 @@
 
 #include <future>
 #include <memory>
+#include <span>
 
 namespace bytedance::bolt::memory::bm {
 
@@ -60,10 +61,20 @@ class SpillWriteFuture {
       std::future<IoResult> rawFuture,
       ManagedFileSegment segment,
       SpillWriteMetadata metadata);
+  ~SpillWriteFuture() noexcept;
+
+  SpillWriteFuture(SpillWriteFuture&&) noexcept = default;
+  SpillWriteFuture& operator=(SpillWriteFuture&& other) noexcept;
+
+  SpillWriteFuture(const SpillWriteFuture&) = delete;
+  SpillWriteFuture& operator=(const SpillWriteFuture&) = delete;
 
   SpillWriteResult get();
+  bool isReady() const;
 
  private:
+  void waitNoThrow() noexcept;
+
   std::future<IoResult> rawFuture_;
   ManagedFileSegment segment_;
   SpillWriteMetadata metadata_;
@@ -113,6 +124,10 @@ class SpillStore {
       size_t rawSize,
       IoPriority priority,
       std::shared_ptr<const BlockDescriptor> descriptor);
+  SpillWriteFuture SubmitWriteBlock(
+      std::span<const char> payload,
+      IoPriority priority,
+      const std::shared_ptr<const BlockDescriptor>& descriptor = nullptr);
 
   SpillReadFuture SubmitReadBlock(
       const ManagedFileSegment& segment,

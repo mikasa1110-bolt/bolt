@@ -12,6 +12,7 @@ add_executable(
   EvictionQueueTest.cpp
   ScopedFdTest.cpp
   ReclaimWriteWindowTest.cpp
+  SpillWriteSessionTest.cpp
   SparkListenableArbitratorContext.cpp
 )
 

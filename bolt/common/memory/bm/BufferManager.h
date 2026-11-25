@@ -36,6 +36,7 @@ struct BlockMemory;
 class BufferManagerStatsCollector;
 class EvictionQueue;
 class SpillWriteDriver;
+class SpillWriteSession;
 class SpillStore;
 
 struct SpillCompressionOptions {
@@ -90,6 +91,10 @@ class BufferManager : public std::enable_shared_from_this<BufferManager> {
       std::span<const std::shared_ptr<BlockHandle>> blocks);
   void Prefetch(std::span<const std::shared_ptr<BlockHandle>> blocks);
   void SpillBlocks(std::span<const std::shared_ptr<BlockHandle>> blocks);
+  SpillWriteSession OpenSpillWriter(MemoryTag tag);
+  SpillWriteSession OpenSpillWriter(
+      MemoryTag tag,
+      const std::shared_ptr<MemoryPool>& allocationPool);
   bool HasSpillBacking(const std::shared_ptr<BlockHandle>& block) const;
   bool IsDirty(const std::shared_ptr<BlockHandle>& block) const;
   /// True only after reclamation completes; false while reading or spilling.
@@ -146,6 +151,7 @@ class BufferManager : public std::enable_shared_from_this<BufferManager> {
   std::unique_ptr<EvictionQueue> evictionQueue_;
 
   friend class BufferHandle;
+  friend class SpillWriteSession;
   friend struct BlockMemory;
 };
 

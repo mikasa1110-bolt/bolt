@@ -76,6 +76,33 @@ SpillWriteFuture::SpillWriteFuture(
       segment_(std::move(segment)),
       metadata_(metadata) {}
 
+SpillWriteFuture::~SpillWriteFuture() noexcept {
+  waitNoThrow();
+}
+
+SpillWriteFuture& SpillWriteFuture::operator=(
+    SpillWriteFuture&& other) noexcept {
+  if (this != &other) {
+    waitNoThrow();
+    rawFuture_ = std::move(other.rawFuture_);
+    segment_ = std::move(other.segment_);
+    metadata_ = other.metadata_;
+  }
+  return *this;
+}
+
+void SpillWriteFuture::waitNoThrow() noexcept {
+  if (!rawFuture_.valid()) {
+    return;
+  }
+  // Wait for in-flight I/O completion before ManagedFileSegment returns the
+  // disk slot or closes the fd on exception unwind / early scope exit.
+  try {
+    (void)rawFuture_.get();
+  } catch (...) {
+  }
+}
+
 SpillWriteResult SpillWriteFuture::get() {
   SpillWriteResult result;
   const auto waitStart = std::chrono::steady_clock::now();
@@ -91,6 +118,12 @@ SpillWriteResult SpillWriteFuture::get() {
   result.storedKind = metadata_.storedKind;
   result.compressed = metadata_.compressed;
   return result;
+}
+
+bool SpillWriteFuture::isReady() const {
+  return rawFuture_.valid() &&
+      rawFuture_.wait_for(std::chrono::seconds::zero()) ==
+      std::future_status::ready;
 }
 
 SpillReadFuture::SpillReadFuture(
@@ -137,8 +170,9 @@ SpillReadResult SpillReadFuture::get() {
 
 SpillStore::SpillStore(SpillStoreConfig config)
     : config_(std::move(config)),
-      compression_(std::make_shared<compress::CompressionManager>(
-          config_.compressionConfig)) {
+      compression_(
+          std::make_shared<compress::CompressionManager>(
+              config_.compressionConfig)) {
   allocator_ = CreateFileSegmentAllocator(config_.fileAllocatorConfig);
   BOLT_CHECK_NOT_NULL(allocator_);
 }
@@ -170,10 +204,21 @@ SpillWriteFuture SpillStore::SubmitWriteBlock(
     std::shared_ptr<const BlockDescriptor> descriptor) {
   BOLT_CHECK(payload.valid());
   BOLT_CHECK_EQ(payload.length(), rawSize);
-
-  auto record = compression_->BuildSpillRecord(
+  return SubmitWriteBlock(
       std::span<const char>(payload.data(), payload.length()),
-      descriptor.get());
+      priority,
+      descriptor);
+}
+
+SpillWriteFuture SpillStore::SubmitWriteBlock(
+    std::span<const char> payload,
+    IoPriority priority,
+    const std::shared_ptr<const BlockDescriptor>& descriptor) {
+  if (!payload.empty()) {
+    BOLT_CHECK_NOT_NULL(payload.data());
+  }
+
+  auto record = compression_->BuildSpillRecord(payload, descriptor.get());
 
   auto allocation = AllocateSegment(record.physicalSize);
   if (!allocation.ok()) {
@@ -185,7 +230,7 @@ SpillWriteFuture SpillStore::SubmitWriteBlock(
   }
 
   SpillWriteMetadata metadata;
-  metadata.rawBytes = rawSize;
+  metadata.rawBytes = record.rawSize;
   metadata.physicalBytes = record.physicalSize;
   metadata.compressionTimeUs = record.compressionTimeUs;
   metadata.storedKind = record.storedKind;
