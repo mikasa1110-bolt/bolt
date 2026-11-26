@@ -34,6 +34,7 @@ if(BOLT_BUILD_TESTING OR BOLT_BUILD_RADIX_SORT_TEST)
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/RadixSortKeyTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/RadixPayloadRowTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/RadixSortSpillSectionsTest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests/RadixSortBmSpillWriterTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/RadixSortRunSorterTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/RadixSortBufferTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../tests/RadixSortRunTest.cpp

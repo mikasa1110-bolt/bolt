@@ -26,6 +26,7 @@
 #include "bolt/buffer/Buffer.h"
 #include "bolt/common/base/SpillConfig.h"
 #include "bolt/common/base/SpillStats.h"
+#include "bolt/common/memory/bm/SpillWriteSession.h"
 #include "bolt/exec/SpillFile.h"
 #include "bolt/exec/radixsort/RadixSortKey.h"
 #include "bolt/exec/radixsort/RadixSortRunStorage.h"
@@ -37,6 +38,7 @@ class RadixSortKeyCodec;
 constexpr uint64_t kRadixSortSpillBufferSize =
     (1UL << 20) - AlignedBuffer::kPaddedSize;
 constexpr uint32_t kCurrentRadixSortSpillFormat = 2;
+constexpr uint64_t kDefaultRadixSortBmSpillBlockSize = 1UL << 20;
 
 struct RadixSortSpillFile {
   std::string path;
@@ -55,6 +57,23 @@ struct RadixSortSpillBlockView {
   const char* keyRecordsBegin{nullptr};
   const char* keyHeapBegin{nullptr};
   char* payloadFixedBegin{nullptr};
+};
+
+/// BM-spilled radix sort block handle paired with the row and heap sizes
+/// needed to reconstruct its 4-section layout (fixed section byte sizes are
+/// derived from rowCount and meta).
+struct RadixSortBmSpillBlock {
+  std::shared_ptr<memory::bm::BlockHandle> handle;
+  RadixSortSpillSectionBatchSize size;
+};
+
+struct RadixSortBmSpillRun {
+  std::vector<RadixSortBmSpillBlock> blocks;
+};
+
+struct RadixSortBmSpillResult {
+  RadixSortBmSpillRun run;
+  memory::bm::SpillWriteSessionStats stats;
 };
 
 class RadixSortSpillWriter {
@@ -85,59 +104,60 @@ class RadixSortSpillWriter {
   }
 
  private:
-  void prepareWriteBuffer();
-
-  void ensureBuffer(uint64_t bytes);
-
-  void resetBuffer(uint64_t bytes);
-
-  void ensureRecordFits(uint64_t recordSize);
-
-  void clearPendingBlock();
-
-  void appendKeyRange(const char* keyBase, vector_size_t count);
-
   std::vector<RadixSortSpillFile> finish();
-
-  void appendSizedKeyRange(
-      const char* keyBase,
-      const RadixSortSpillSectionBatchSize& batchSize);
-
-  void flush();
 
   const common::CompressionKind compressionKind_;
   const uint64_t writeBufferSize_;
   memory::MemoryPool* const pool_;
   std::unique_ptr<SpillWriter> spillWriter_;
-
-  struct PendingRange {
-    const char* keyBase{nullptr};
-    uint32_t rowCount{0};
-    uint64_t keyHeapBytes{0};
-    uint64_t payloadHeapBytes{0};
-  };
-
-  struct PendingBlock {
-    std::vector<PendingRange> ranges;
-    uint64_t rowCount{0};
-    uint64_t keyHeapBytes{0};
-    uint64_t payloadHeapBytes{0};
-
-    uint64_t totalBytes(uint64_t fixedBytesPerRow) const {
-      return rowCount * fixedBytesPerRow + keyHeapBytes + payloadHeapBytes;
-    }
-  };
-
-  RadixSortSpillSectionMeta meta_;
-  PendingBlock pendingBlock_;
-  BufferPtr buffer_;
-  uint64_t normalBufferSize_{0};
-  uint64_t pendingBodyCapacity_{0};
   uint64_t inputBytes_{0};
   uint64_t firstBlockUncompressedSize_{0};
   uint64_t firstBlockStoredSize_{0};
   bool finished_{false};
 };
+
+/// Packs sorted run rows in [beginRow, end) into ~targetBlockBytes bodies and
+/// writes them directly to BufferManager. Stateless and reusable across
+/// writeRun() calls; returns session stats without mutating any SpillStats.
+/// Note: the constructor only verifies that `bmAllocationPool` is non-null; BM
+/// checks that it is a direct leaf of `bufferManager` on the first non-empty
+/// `writeRun()` via `OpenSpillWriter()`.
+class RadixSortBmSpillWriter {
+ public:
+  RadixSortBmSpillWriter(
+      std::shared_ptr<memory::bm::BufferManager> bufferManager,
+      std::shared_ptr<memory::MemoryPool> bmAllocationPool,
+      memory::MemoryPool* packPool,
+      uint64_t targetBlockBytes = kDefaultRadixSortBmSpillBlockSize);
+
+  RadixSortBmSpillResult writeRun(
+      const RadixSortRunStorage& storage,
+      const PayloadRowLayout* payloadLayout,
+      uint64_t beginRow = 0) const;
+
+ private:
+  std::shared_ptr<memory::bm::BufferManager> bufferManager_;
+  std::shared_ptr<memory::MemoryPool> bmAllocationPool_;
+  memory::MemoryPool* packPool_;
+  uint64_t targetBodyBytes_;
+};
+
+/// Validates the 4-section layout of a BM-spilled radix sort block and
+/// restores variable-length payload pointers in-place inside `body`.
+///
+/// Contract:
+/// - `body` must refer to the mutable pinned payload buffer of the block with
+///   length equal to its uncompressed byte size.
+/// - Because variable-length payload pointers are patched in-place to
+///   process-local addresses, each block must be pinned and decoded at most
+///   once, must never be marked dirty via MarkDirty(), and must never be
+///   re-spilled to BM.
+/// - Callers should release the external BlockHandle before dropping the
+///   pinned BufferHandle so the block is destroyed rather than reused.
+RadixSortSpillBlockView decodeRadixSortBmSpillBlock(
+    std::span<char> body,
+    const RadixSortSpillSectionBatchSize& size,
+    const RadixSortSpillSectionMeta& meta);
 
 class RadixSortSpillReader : protected SpillReadFileInput {
  public:

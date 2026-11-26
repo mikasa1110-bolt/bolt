@@ -27,6 +27,8 @@
 #include "bolt/common/base/BitUtil.h"
 #include "bolt/common/base/Exceptions.h"
 #include "bolt/common/file/FileSystems.h"
+#include "bolt/common/memory/bm/BufferManager.h"
+#include "bolt/common/memory/bm/compress/CompressionRecord.h"
 #include "bolt/common/time/Timer.h"
 #include "bolt/exec/radixsort/RadixSortKeyCodec.h"
 
@@ -178,6 +180,73 @@ void cleanupSpillFilesNoThrow(const Files& files) noexcept {
   }
 }
 
+class RadixSortSpillBlockPacker {
+ public:
+  using EmitBlock = folly::FunctionRef<
+      void(char* blockStart, const RadixSortSpillSectionBatchSize& size)>;
+  /// Invoked before growing the scratch buffer when a single row exceeds
+  /// normalBodyCapacity_; optional (nullptr skips the check).
+  using CheckOversizedRecord = folly::Function<void(uint64_t recordBytes)>;
+
+  RadixSortSpillBlockPacker(
+      memory::MemoryPool* pool,
+      const RadixSortSpillSectionMeta& meta,
+      uint64_t headerBytes,
+      uint64_t normalBodyCapacity,
+      CheckOversizedRecord checkOversizedRecord = nullptr);
+
+  void packRun(
+      const RadixSortRunStorage& storage,
+      uint64_t beginRow,
+      EmitBlock emitBlock);
+
+ private:
+  struct PendingRange {
+    const char* keyBase{nullptr};
+    uint32_t rowCount{0};
+    uint64_t keyHeapBytes{0};
+    uint64_t payloadHeapBytes{0};
+  };
+
+  struct PendingBlock {
+    std::vector<PendingRange> ranges;
+    uint64_t rowCount{0};
+    uint64_t keyHeapBytes{0};
+    uint64_t payloadHeapBytes{0};
+
+    uint64_t totalBytes(uint64_t fixedBytesPerRow) const {
+      return rowCount * fixedBytesPerRow + keyHeapBytes + payloadHeapBytes;
+    }
+  };
+
+  void ensureBuffer(uint64_t bytes);
+
+  void resetBuffer(uint64_t bodyCapacity);
+
+  void ensureRecordFits(uint64_t recordSize);
+
+  void clearPendingBlock();
+
+  void
+  appendKeyRange(const char* keyBase, vector_size_t count, EmitBlock emitBlock);
+
+  void appendSizedKeyRange(
+      const char* keyBase,
+      const RadixSortSpillSectionBatchSize& batchSize);
+
+  void flush(EmitBlock emitBlock);
+
+  memory::MemoryPool* const pool_;
+  const RadixSortSpillSectionMeta& meta_;
+  const uint64_t headerBytes_;
+  const uint64_t normalBodyCapacity_;
+  CheckOversizedRecord checkOversizedRecord_;
+  uint64_t normalBufferBytes_{0};
+  PendingBlock pendingBlock_;
+  BufferPtr buffer_;
+  uint64_t pendingBodyCapacity_{0};
+};
+
 } // namespace
 
 RadixSortSpillWriter::RadixSortSpillWriter(
@@ -202,51 +271,66 @@ RadixSortSpillWriter::~RadixSortSpillWriter() {
   }
 }
 
-void RadixSortSpillWriter::prepareWriteBuffer() {
-  const auto requested = writeBufferSize_;
-  BOLT_CHECK_GT(
-      requested,
-      kBlockHeaderSize,
-      "Radix sort spill write buffer must fit block header");
-  ensureBuffer(requested);
-  normalBufferSize_ = requested;
-  resetBuffer(normalBufferSize_);
-}
-
-void RadixSortSpillWriter::resetBuffer(uint64_t bytes) {
-  clearPendingBlock();
-  pendingBodyCapacity_ = bytes - kBlockHeaderSize;
-}
-
 std::vector<RadixSortSpillFile> RadixSortSpillWriter::writeRun(
     const RadixSortRunStorage& storage,
     const PayloadRowLayout* payloadLayout,
     uint64_t beginRow) {
   BOLT_CHECK_LE(beginRow, storage.size());
-  prepareWriteBuffer();
+  BOLT_CHECK_GT(
+      writeBufferSize_,
+      kBlockHeaderSize,
+      "Radix sort spill write buffer must fit block header");
 
-  const auto& keyLayout = storage.layout();
-  meta_ = RadixSortSpillSectionMeta::create(keyLayout, payloadLayout);
-  if (beginRow == 0) {
-    for (const auto& block : storage.keyBlocks()) {
-      appendKeyRange(block.base, block.count);
-    }
-    return finish();
-  }
+  const auto meta =
+      RadixSortSpillSectionMeta::create(storage.layout(), payloadLayout);
+  RadixSortSpillBlockPacker packer(
+      pool_,
+      meta,
+      kBlockHeaderSize,
+      writeBufferSize_ - kBlockHeaderSize,
+      [compressionKind = compressionKind_](uint64_t recordSize) {
+        BOLT_CHECK_LE(
+            recordSize,
+            std::numeric_limits<int32_t>::max(),
+            "Radix sort spill record exceeds block or codec limit");
+        if (compressionKind != common::CompressionKind_NONE) {
+          spillCompressionBound(
+              compressionKind, static_cast<int32_t>(recordSize));
+        }
+      });
+  packer.packRun(
+      storage,
+      beginRow,
+      [this, &meta](char* start, const RadixSortSpillSectionBatchSize& size) {
+        const auto rowCount = static_cast<uint32_t>(size.rowCount);
+        const auto keyRecordBytes = size.rowCount * meta.wireKeyRecordSize;
+        const auto payloadFixedBytes = size.rowCount * meta.payloadFixedSize;
+        const auto bodyBytes = size.totalBytes(meta.fixedWireBytesPerRow());
+        BOLT_DCHECK_LE(bodyBytes, std::numeric_limits<int32_t>::max());
+        const auto uncompressedSize = static_cast<int32_t>(bodyBytes);
+        inputBytes_ += bodyBytes;
 
-  uint64_t row = beginRow;
-  while (row < storage.size()) {
-    const auto range =
-        storage.keyRangeAt(row, std::numeric_limits<vector_size_t>::max());
-    BOLT_DCHECK_GT(range.count, 0);
-    appendKeyRange(range.data, range.count);
-    row += range.count;
-  }
+        auto* header = reinterpret_cast<RadixSortSpillBlockHeader*>(start);
+        *header = RadixSortSpillBlockHeader{
+            uncompressedSize,
+            uncompressedSize,
+            rowCount,
+            kCurrentRadixSortSpillFormat,
+            keyRecordBytes,
+            size.keyHeapBytes,
+            payloadFixedBytes,
+            size.payloadHeapBytes};
+        spillWriter_->writeEncodedBlock(
+            start, kBlockHeaderSize, uncompressedSize, rowCount);
+        if (firstBlockUncompressedSize_ == 0) {
+          firstBlockUncompressedSize_ = uncompressedSize;
+          firstBlockStoredSize_ = header->storedSize;
+        }
+      });
   return finish();
 }
 
 std::vector<RadixSortSpillFile> RadixSortSpillWriter::finish() {
-  flush();
   auto spillFiles = spillWriter_->finish();
   auto cleanupFilesOnError = folly::makeGuard(
       [&spillFiles]() { cleanupSpillFilesNoThrow(spillFiles); });
@@ -260,37 +344,94 @@ std::vector<RadixSortSpillFile> RadixSortSpillWriter::finish() {
   return files;
 }
 
-void RadixSortSpillWriter::ensureBuffer(uint64_t bytes) {
-  const auto required = std::max<uint64_t>(bytes, kBlockHeaderSize + 1);
+namespace {
+
+RadixSortSpillBlockPacker::RadixSortSpillBlockPacker(
+    memory::MemoryPool* pool,
+    const RadixSortSpillSectionMeta& meta,
+    uint64_t headerBytes,
+    uint64_t normalBodyCapacity,
+    CheckOversizedRecord checkOversizedRecord)
+    : pool_(pool),
+      meta_(meta),
+      headerBytes_(headerBytes),
+      normalBodyCapacity_(normalBodyCapacity),
+      checkOversizedRecord_(std::move(checkOversizedRecord)) {
+  BOLT_CHECK_NOT_NULL(pool_);
+  BOLT_CHECK_GT(
+      normalBodyCapacity_,
+      0,
+      "Radix sort spill block body capacity must be positive");
+  const auto initialBufferBytes =
+      checkedAdd<uint64_t>(headerBytes_, normalBodyCapacity_);
+  BOLT_CHECK(
+      initialBufferBytes.has_value(), "Radix sort spill buffer size overflows");
+  normalBufferBytes_ = *initialBufferBytes;
+}
+
+void RadixSortSpillBlockPacker::resetBuffer(uint64_t bodyCapacity) {
+  clearPendingBlock();
+  pendingBodyCapacity_ = bodyCapacity;
+}
+
+void RadixSortSpillBlockPacker::packRun(
+    const RadixSortRunStorage& storage,
+    uint64_t beginRow,
+    EmitBlock emitBlock) {
+  BOLT_CHECK_LE(beginRow, storage.size());
+  if (beginRow == storage.size()) {
+    return;
+  }
+  ensureBuffer(normalBufferBytes_);
+  resetBuffer(normalBodyCapacity_);
+
+  if (beginRow == 0) {
+    for (const auto& block : storage.keyBlocks()) {
+      appendKeyRange(block.base, block.count, emitBlock);
+    }
+  } else {
+    uint64_t row = beginRow;
+    while (row < storage.size()) {
+      const auto range =
+          storage.keyRangeAt(row, std::numeric_limits<vector_size_t>::max());
+      BOLT_DCHECK_GT(range.count, 0);
+      appendKeyRange(range.data, range.count, emitBlock);
+      row += range.count;
+    }
+  }
+  flush(emitBlock);
+}
+
+void RadixSortSpillBlockPacker::ensureBuffer(uint64_t bytes) {
+  const auto required = std::max<uint64_t>(bytes, headerBytes_ + 1);
   if (buffer_ == nullptr || buffer_->capacity() < required) {
     buffer_ = AlignedBuffer::allocate<char>(required, pool_, 0);
   }
 }
 
-void RadixSortSpillWriter::ensureRecordFits(uint64_t recordSize) {
-  BOLT_CHECK_LE(
-      recordSize,
-      std::numeric_limits<int32_t>::max(),
-      "Radix sort spill record exceeds block or codec limit");
-  if (compressionKind_ != common::CompressionKind_NONE) {
-    spillCompressionBound(compressionKind_, static_cast<int32_t>(recordSize));
+void RadixSortSpillBlockPacker::ensureRecordFits(uint64_t recordSize) {
+  if (checkOversizedRecord_) {
+    checkOversizedRecord_(recordSize);
   }
-  ensureBuffer(kBlockHeaderSize + recordSize);
+  const auto totalBytes = checkedAdd<uint64_t>(headerBytes_, recordSize);
+  BOLT_CHECK(totalBytes.has_value(), "Radix sort spill record overflows");
+  ensureBuffer(*totalBytes);
   BOLT_DCHECK(pendingBlock_.ranges.empty());
   BOLT_DCHECK_EQ(pendingBlock_.totalBytes(meta_.fixedWireBytesPerRow()), 0);
   pendingBodyCapacity_ = recordSize;
 }
 
-void RadixSortSpillWriter::clearPendingBlock() {
+void RadixSortSpillBlockPacker::clearPendingBlock() {
   pendingBlock_.ranges.clear();
   pendingBlock_.rowCount = 0;
   pendingBlock_.keyHeapBytes = 0;
   pendingBlock_.payloadHeapBytes = 0;
 }
 
-void RadixSortSpillWriter::appendKeyRange(
+void RadixSortSpillBlockPacker::appendKeyRange(
     const char* keyBase,
-    vector_size_t count) {
+    vector_size_t count,
+    EmitBlock emitBlock) {
   const auto keyWidth = meta_.runtimeKeyRecordSize;
   vector_size_t processed = 0;
   while (processed < count) {
@@ -302,7 +443,7 @@ void RadixSortSpillWriter::appendKeyRange(
         meta_, key, count - processed, pendingBodyCapacity_ - pendingBytes);
     if (FOLLY_UNLIKELY(batchSize.rowCount == 0)) {
       if (!pendingBlock_.ranges.empty()) {
-        flush();
+        flush(emitBlock);
         continue;
       }
       batchSize = RadixSortSpillSections::sizeForSerializeRows(
@@ -319,7 +460,7 @@ void RadixSortSpillWriter::appendKeyRange(
   }
 }
 
-void RadixSortSpillWriter::appendSizedKeyRange(
+void RadixSortSpillBlockPacker::appendSizedKeyRange(
     const char* keyBase,
     const RadixSortSpillSectionBatchSize& batchSize) {
   BOLT_DCHECK_GT(batchSize.rowCount, 0);
@@ -338,25 +479,27 @@ void RadixSortSpillWriter::appendSizedKeyRange(
   pendingBlock_.payloadHeapBytes += batchSize.payloadHeapBytes;
 }
 
-void RadixSortSpillWriter::flush() {
+void RadixSortSpillBlockPacker::flush(EmitBlock emitBlock) {
   if (pendingBlock_.ranges.empty()) {
     return;
   }
   auto* const start = buffer_->asMutable<char>();
-  const auto rowCount = pendingBlock_.rowCount;
-  const auto keyRecordBytes = rowCount * meta_.wireKeyRecordSize;
+  const auto rowCount64 = pendingBlock_.rowCount;
+  BOLT_CHECK_GT(rowCount64, 0);
+  BOLT_CHECK_LE(
+      rowCount64,
+      std::numeric_limits<uint32_t>::max(),
+      "Radix sort spill block row count overflows uint32_t");
+  const auto keyRecordBytes = rowCount64 * meta_.wireKeyRecordSize;
   const auto keyHeapBytes = pendingBlock_.keyHeapBytes;
-  const auto payloadFixedBytes = rowCount * meta_.payloadFixedSize;
+  const auto payloadFixedBytes = rowCount64 * meta_.payloadFixedSize;
   const auto payloadHeapBytes = pendingBlock_.payloadHeapBytes;
-  const auto uncompressedBytes =
-      pendingBlock_.totalBytes(meta_.fixedWireBytesPerRow());
+  const auto bodyBytes = pendingBlock_.totalBytes(meta_.fixedWireBytesPerRow());
   BOLT_DCHECK_EQ(
-      uncompressedBytes,
+      bodyBytes,
       keyRecordBytes + keyHeapBytes + payloadFixedBytes + payloadHeapBytes);
-  BOLT_DCHECK_LE(uncompressedBytes, std::numeric_limits<int32_t>::max());
-  const auto uncompressedSize = static_cast<int32_t>(uncompressedBytes);
 
-  auto* keyRecords = start + kBlockHeaderSize;
+  auto* keyRecords = start + headerBytes_;
   auto* keyHeap = keyRecords + keyRecordBytes;
   auto* payloadFixed = keyHeap + keyHeapBytes;
   auto* payloadHeap = payloadFixed + payloadFixedBytes;
@@ -385,26 +528,14 @@ void RadixSortSpillWriter::flush() {
   BOLT_DCHECK(payloadFixedCursor == payloadFixed + payloadFixedBytes);
   BOLT_DCHECK(payloadHeapCursor == payloadHeap + payloadHeapBytes);
 
-  inputBytes_ += uncompressedBytes;
-
-  auto* header = buffer_->asMutable<RadixSortSpillBlockHeader>();
-  *header = RadixSortSpillBlockHeader{
-      uncompressedSize,
-      uncompressedSize,
-      static_cast<uint32_t>(rowCount),
-      kCurrentRadixSortSpillFormat,
-      keyRecordBytes,
-      keyHeapBytes,
-      payloadFixedBytes,
-      payloadHeapBytes};
-  spillWriter_->writeEncodedBlock(
-      start, kBlockHeaderSize, uncompressedSize, rowCount);
-  if (firstBlockUncompressedSize_ == 0) {
-    firstBlockUncompressedSize_ = uncompressedSize;
-    firstBlockStoredSize_ = header->storedSize;
-  }
-  resetBuffer(normalBufferSize_);
+  emitBlock(
+      start,
+      RadixSortSpillSectionBatchSize{
+          rowCount64, keyHeapBytes, payloadHeapBytes});
+  resetBuffer(normalBodyCapacity_);
 }
+
+} // namespace
 
 RadixSortSpillReader::RadixSortSpillReader(
     const RadixSortSpillFile& file,
@@ -457,6 +588,75 @@ void RadixSortSpillReader::recycleSerializedBuffer() {
   serializedBuffer_.reset();
 }
 
+namespace {
+
+void validateRadixSortSpillBlockLayout(
+    const RadixSortSpillSectionMeta& meta,
+    const RadixSortSpillSectionBatchSize& size,
+    uint64_t bodyBytes) {
+  BOLT_CHECK_GT(size.rowCount, 0);
+  BOLT_CHECK_LE(
+      size.rowCount,
+      std::numeric_limits<uint32_t>::max(),
+      "Radix sort spill block row count overflows uint32_t");
+  const auto keyRecordBytes =
+      checkedSectionSize(size.rowCount, meta.wireKeyRecordSize);
+  const auto payloadFixedBytes =
+      checkedSectionSize(size.rowCount, meta.payloadFixedSize);
+  if (meta.hasKeyHeap) {
+    BOLT_CHECK_GT(
+        size.keyHeapBytes, 0, "Variable radix sort key heap is empty");
+  } else {
+    BOLT_CHECK_EQ(size.keyHeapBytes, 0, "Fixed radix sort key has a key heap");
+  }
+  if (!meta.hasPayload) {
+    BOLT_CHECK_EQ(
+        payloadFixedBytes,
+        0,
+        "Key-only radix sort spill has a payload fixed section");
+    BOLT_CHECK_EQ(
+        size.payloadHeapBytes,
+        0,
+        "Key-only radix sort spill has a payload heap section");
+  } else if (!meta.hasVariablePayload()) {
+    BOLT_CHECK_EQ(
+        size.payloadHeapBytes,
+        0,
+        "Fixed radix sort payload has a payload heap section");
+  }
+  const auto expectedBodyBytes = checkedBlockBodySize(
+      keyRecordBytes,
+      size.keyHeapBytes,
+      payloadFixedBytes,
+      size.payloadHeapBytes);
+  BOLT_CHECK_EQ(bodyBytes, expectedBodyBytes);
+}
+
+RadixSortSpillBlockView decodeRadixSortSpillBlockBody(
+    char* body,
+    const RadixSortSpillSectionBatchSize& size,
+    const RadixSortSpillSectionMeta& meta) {
+  BOLT_CHECK_NOT_NULL(body);
+  const auto keyRecordBytes =
+      checkedSectionSize(size.rowCount, meta.wireKeyRecordSize);
+  const auto payloadFixedBytes =
+      checkedSectionSize(size.rowCount, meta.payloadFixedSize);
+  char* keyRecords = body;
+  char* keyHeap = keyRecords + keyRecordBytes;
+  char* payloadFixed = keyHeap + size.keyHeapBytes;
+  char* payloadHeap = payloadFixed + payloadFixedBytes;
+  char* const payloadHeapEnd = payloadHeap + size.payloadHeapBytes;
+  if (meta.hasVariablePayload()) {
+    const auto validRows =
+        RadixSortSpillSections::restorePayloadPointersInSectionRows(
+            meta, size.rowCount, payloadFixed, payloadHeap, payloadHeapEnd);
+    BOLT_CHECK(validRows, "Invalid radix sort spill payload heap");
+  }
+  return RadixSortSpillBlockView{keyRecords, keyHeap, payloadFixed};
+}
+
+} // namespace
+
 std::optional<RadixSortSpillBlockView> RadixSortSpillReader::nextBatch() {
   if (inputAtEnd()) {
     finishReading();
@@ -490,41 +690,16 @@ std::optional<RadixSortSpillBlockView> RadixSortSpillReader::nextBatch() {
         spillCompressionBound(compressionKind_, uncompressedSize),
         "Invalid compressed radix sort spill block size");
   }
-  const auto keyRecordBytes =
+  const auto expectedKeyRecordBytes =
       checkedSectionSize(header.rowCount, meta_.wireKeyRecordSize);
-  const auto payloadFixedBytes =
+  const auto expectedPayloadFixedBytes =
       checkedSectionSize(header.rowCount, meta_.payloadFixedSize);
-  BOLT_CHECK_EQ(header.keyRecordBytes, keyRecordBytes);
-  BOLT_CHECK_EQ(header.payloadFixedBytes, payloadFixedBytes);
-  if (meta_.hasKeyHeap) {
-    BOLT_CHECK_GT(
-        header.keyHeapBytes, 0, "Variable radix sort key heap is empty");
-  } else {
-    BOLT_CHECK_EQ(
-        header.keyHeapBytes, 0, "Fixed radix sort key has a key heap");
-  }
-  if (!meta_.hasPayload) {
-    BOLT_CHECK_EQ(
-        header.payloadFixedBytes,
-        0,
-        "Key-only radix sort spill has a payload fixed section");
-    BOLT_CHECK_EQ(
-        header.payloadHeapBytes,
-        0,
-        "Key-only radix sort spill has a payload heap section");
-  } else if (!meta_.hasVariablePayload()) {
-    BOLT_CHECK_EQ(
-        header.payloadHeapBytes,
-        0,
-        "Fixed radix sort payload has a payload heap section");
-  }
-  const auto expectedUncompressedSize = checkedBlockBodySize(
-      header.keyRecordBytes,
-      header.keyHeapBytes,
-      header.payloadFixedBytes,
-      header.payloadHeapBytes);
-  BOLT_CHECK_EQ(
-      static_cast<uint64_t>(uncompressedSize), expectedUncompressedSize);
+  BOLT_CHECK_EQ(header.keyRecordBytes, expectedKeyRecordBytes);
+  BOLT_CHECK_EQ(header.payloadFixedBytes, expectedPayloadFixedBytes);
+  const RadixSortSpillSectionBatchSize batchSize{
+      header.rowCount, header.keyHeapBytes, header.payloadHeapBytes};
+  validateRadixSortSpillBlockLayout(
+      meta_, batchSize, static_cast<uint64_t>(uncompressedSize));
   BOLT_CHECK_LE(
       static_cast<uint64_t>(storedSize),
       inputRemainingFileBytes(),
@@ -555,18 +730,7 @@ std::optional<RadixSortSpillBlockView> RadixSortSpillReader::nextBatch() {
         uncompressedSize);
   }
 
-  char* keyRecords = block;
-  char* keyHeap = keyRecords + header.keyRecordBytes;
-  char* payloadFixed = keyHeap + header.keyHeapBytes;
-  char* payloadHeap = payloadFixed + header.payloadFixedBytes;
-  char* const payloadHeapEnd = payloadHeap + header.payloadHeapBytes;
-  if (meta_.hasVariablePayload()) {
-    const auto validRows =
-        RadixSortSpillSections::restorePayloadPointersInSectionRows(
-            meta_, header.rowCount, payloadFixed, payloadHeap, payloadHeapEnd);
-    BOLT_CHECK(validRows, "Invalid radix sort spill payload heap");
-  }
-  return RadixSortSpillBlockView{keyRecords, keyHeap, payloadFixed};
+  return decodeRadixSortSpillBlockBody(block, batchSize, meta_);
 }
 
 uint64_t RadixSortSpillReader::spillReadIOTimeUs() const {
@@ -1548,6 +1712,86 @@ uint64_t RadixSortMerger::getSpillReadIOTime() const {
     }
   }
   return time;
+}
+
+namespace {
+
+uint64_t computeBmSpillBodyCapacity(uint64_t targetBlockBytes) {
+  const auto headerSize = memory::bm::compress::SpillRecordHeaderSize();
+  BOLT_CHECK_GT(
+      targetBlockBytes,
+      headerSize,
+      "Radix sort BM spill block size must exceed record header size");
+  BOLT_CHECK_LE(
+      targetBlockBytes,
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+      "Radix sort BM spill block size exceeds int32 max");
+  return targetBlockBytes - headerSize;
+}
+
+} // namespace
+
+RadixSortBmSpillWriter::RadixSortBmSpillWriter(
+    std::shared_ptr<memory::bm::BufferManager> bufferManager,
+    std::shared_ptr<memory::MemoryPool> bmAllocationPool,
+    memory::MemoryPool* packPool,
+    uint64_t targetBlockBytes)
+    : bufferManager_(std::move(bufferManager)),
+      bmAllocationPool_(std::move(bmAllocationPool)),
+      packPool_(packPool),
+      targetBodyBytes_(computeBmSpillBodyCapacity(targetBlockBytes)) {
+  BOLT_CHECK_NOT_NULL(bufferManager_);
+  BOLT_CHECK_NOT_NULL(bmAllocationPool_);
+  BOLT_CHECK_NOT_NULL(packPool_);
+}
+
+RadixSortBmSpillResult RadixSortBmSpillWriter::writeRun(
+    const RadixSortRunStorage& storage,
+    const PayloadRowLayout* payloadLayout,
+    uint64_t beginRow) const {
+  BOLT_CHECK_LE(beginRow, storage.size());
+  RadixSortBmSpillResult result;
+  if (beginRow == storage.size()) {
+    return result;
+  }
+
+  const auto meta =
+      RadixSortSpillSectionMeta::create(storage.layout(), payloadLayout);
+  auto session = bufferManager_->OpenSpillWriter(
+      memory::bm::MemoryTag::kSort, bmAllocationPool_);
+  const auto fixedBytesPerRow = meta.fixedWireBytesPerRow();
+
+  RadixSortSpillBlockPacker packer(
+      packPool_, meta, /*headerBytes=*/0, targetBodyBytes_);
+  packer.packRun(
+      storage,
+      beginRow,
+      [&](char* body, const RadixSortSpillSectionBatchSize& size) {
+        session.WriteBlock(
+            std::span<const char>(body, size.totalBytes(fixedBytesPerRow)));
+        result.run.blocks.push_back(RadixSortBmSpillBlock{nullptr, size});
+      });
+
+  auto handles = session.Finish();
+  BOLT_CHECK_EQ(handles.size(), result.run.blocks.size());
+  for (size_t i = 0; i < handles.size(); ++i) {
+    BOLT_CHECK_NOT_NULL(handles[i]);
+    BOLT_CHECK_EQ(
+        handles[i]->size(),
+        result.run.blocks[i].size.totalBytes(fixedBytesPerRow));
+    result.run.blocks[i].handle = std::move(handles[i]);
+  }
+
+  result.stats = session.stats();
+  return result;
+}
+
+RadixSortSpillBlockView decodeRadixSortBmSpillBlock(
+    std::span<char> body,
+    const RadixSortSpillSectionBatchSize& size,
+    const RadixSortSpillSectionMeta& meta) {
+  validateRadixSortSpillBlockLayout(meta, size, body.size());
+  return decodeRadixSortSpillBlockBody(body.data(), size, meta);
 }
 
 } // namespace bytedance::bolt::exec::radixsort
