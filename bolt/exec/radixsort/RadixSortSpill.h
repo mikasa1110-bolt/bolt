@@ -355,6 +355,17 @@ std::unique_ptr<RadixSortMergeStream> makeRadixSortSpillMergeStream(
     bool spillUringEnabled,
     RadixSortSpillReadBufferCache* bufferCache = nullptr);
 
+std::unique_ptr<RadixSortMergeStream> makeRadixSortBmSpillMergeStream(
+    RadixSortBmSpillRun run,
+    RadixSortSpillSectionMeta meta,
+    std::shared_ptr<memory::bm::BufferManager> bufferManager);
+
+std::vector<std::unique_ptr<RadixSortMergeStream>>
+makeRadixSortBmSpillMergeStreams(
+    std::vector<RadixSortBmSpillRun> runs,
+    const RadixSortSpillSectionMeta& meta,
+    std::shared_ptr<memory::bm::BufferManager> bufferManager);
+
 class RadixSortMerger {
  public:
   using CompareFixedKeys = int32_t (*)(const char*, const char*, uint32_t);

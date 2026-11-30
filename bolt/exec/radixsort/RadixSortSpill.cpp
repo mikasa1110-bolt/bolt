@@ -17,6 +17,7 @@
 #include "bolt/exec/radixsort/RadixSortSpill.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -822,6 +823,86 @@ void RadixSortVariableMemoryRunMergeStream::loadCurrent() {
 
 namespace {
 
+class RadixSortBmSpillRunCore {
+ public:
+  RadixSortBmSpillRunCore(
+      RadixSortSpillSectionMeta meta,
+      RadixSortBmSpillRun run,
+      std::shared_ptr<memory::bm::BufferManager> bufferManager)
+      : bufferManager_(std::move(bufferManager)),
+        meta_(std::move(meta)),
+        blocks_(std::move(run.blocks)) {
+    BOLT_CHECK_NOT_NULL(bufferManager_);
+    BOLT_CHECK(
+        !blocks_.empty(),
+        "Radix sort BM spill run must have at least one block");
+    for (const auto& block : blocks_) {
+      BOLT_CHECK_NOT_NULL(block.handle);
+    }
+  }
+
+  std::optional<RadixSortSpillBlockView> nextBatch() {
+    currentHandle_ = memory::bm::BufferHandle{};
+    if (nextBlockIndex_ == blocks_.size()) {
+      return std::nullopt;
+    }
+    const size_t blockIndex = nextBlockIndex_++;
+    auto& block = blocks_[blockIndex];
+    BOLT_CHECK_NOT_NULL(block.handle);
+    const auto blockBytes = block.handle->size();
+    MicrosecondTimer readTimer(&spillReadTimeUs_);
+    const auto statsBefore = bufferManager_->stats();
+    auto pinned = bufferManager_->Pin(block.handle);
+    const auto statsAfter = bufferManager_->stats();
+    spillDecompressTimeUs_ += statsAfter.spillDecompressionTimeUs >
+            statsBefore.spillDecompressionTimeUs
+        ? statsAfter.spillDecompressionTimeUs -
+            statsBefore.spillDecompressionTimeUs
+        : 0;
+    spillReadIOTimeUs_ += statsAfter.spillReadFutureWaitTimeUs >
+            statsBefore.spillReadFutureWaitTimeUs
+        ? statsAfter.spillReadFutureWaitTimeUs -
+            statsBefore.spillReadFutureWaitTimeUs
+        : 0;
+    block.handle.reset();
+    if (blockIndex + 1 < blocks_.size()) {
+      bufferManager_->Prefetch(
+          std::array<std::shared_ptr<memory::bm::BlockHandle>, 1>{
+              blocks_[blockIndex + 1].handle});
+    }
+    auto view = decodeRadixSortBmSpillBlock(
+        std::span<char>(pinned.Ptr(), blockBytes), block.size, meta_);
+    currentHandle_ = std::move(pinned);
+    return view;
+  }
+
+  uint64_t spillReadTimeUs() const {
+    return spillReadTimeUs_;
+  }
+
+  uint64_t spillDecompressTimeUs() const {
+    return spillDecompressTimeUs_;
+  }
+
+  uint64_t spillReadIOTimeUs() const {
+    return spillReadIOTimeUs_;
+  }
+
+  const RadixSortSpillSectionMeta& meta() const {
+    return meta_;
+  }
+
+ private:
+  std::shared_ptr<memory::bm::BufferManager> bufferManager_;
+  RadixSortSpillSectionMeta meta_;
+  std::vector<RadixSortBmSpillBlock> blocks_;
+  memory::bm::BufferHandle currentHandle_;
+  size_t nextBlockIndex_{0};
+  uint64_t spillReadTimeUs_{0};
+  uint64_t spillDecompressTimeUs_{0};
+  uint64_t spillReadIOTimeUs_{0};
+};
+
 class RadixSortSpillLogicalRunCore {
  public:
   RadixSortSpillLogicalRunCore(
@@ -1211,6 +1292,51 @@ std::unique_ptr<RadixSortMergeStream> makeRadixSortSpillMergeStream(
       std::move(meta), std::move(run), pool, spillUringEnabled, bufferCache);
   cleanupFilesOnError.dismiss();
   return stream;
+}
+
+std::unique_ptr<RadixSortMergeStream> makeRadixSortBmSpillMergeStream(
+    RadixSortBmSpillRun run,
+    RadixSortSpillSectionMeta meta,
+    std::shared_ptr<memory::bm::BufferManager> bufferManager) {
+  // Release any remaining blocks in localRun while parameter bufferManager is
+  // still alive.
+  auto localRun = std::move(run);
+  return makeSpillMergeStream<RadixSortBmSpillRunCore>(
+      std::move(meta), std::move(localRun), bufferManager);
+}
+
+std::vector<std::unique_ptr<RadixSortMergeStream>>
+makeRadixSortBmSpillMergeStreams(
+    std::vector<RadixSortBmSpillRun> runs,
+    const RadixSortSpillSectionMeta& meta,
+    std::shared_ptr<memory::bm::BufferManager> bufferManager) {
+  // Move runs into a local container and retain bufferManager by value so
+  // reverse local destruction tears down streams and remaining runs before
+  // bufferManager is destroyed.
+  auto localRuns = std::move(runs);
+  BOLT_CHECK_NOT_NULL(bufferManager);
+  {
+    std::vector<std::shared_ptr<memory::bm::BlockHandle>> firstHandles;
+    for (const auto& run : localRuns) {
+      if (!run.blocks.empty()) {
+        BOLT_CHECK_NOT_NULL(run.blocks[0].handle);
+        firstHandles.push_back(run.blocks[0].handle);
+      }
+    }
+    if (!firstHandles.empty()) {
+      bufferManager->Prefetch(firstHandles);
+    }
+  }
+  std::vector<std::unique_ptr<RadixSortMergeStream>> streams;
+  streams.reserve(localRuns.size());
+  for (auto& run : localRuns) {
+    if (run.blocks.empty()) {
+      continue;
+    }
+    streams.push_back(
+        makeRadixSortBmSpillMergeStream(std::move(run), meta, bufferManager));
+  }
+  return streams;
 }
 
 RadixSortMerger::RadixSortMerger(
