@@ -23,6 +23,8 @@
 #include "bolt/common/memory/bm/MemoryTag.h"
 #include "bolt/common/memory/bm/SpillStore.h"
 #include "bolt/common/memory/bm/compress/CompressionManager.h"
+#include "bolt/common/memory/bm/file/FileSegmentAllocator.h"
+#include "bolt/common/memory/bm/file/ManagedFileSegment.h"
 #include "bolt/common/memory/bm/file/tests/FileSegmentAllocatorTestUtil.h"
 
 #include <array>
@@ -41,6 +43,25 @@
 
 namespace bytedance::bolt::memory::bm {
 namespace {
+
+class TrackingSegmentAllocator : public FileSegmentAllocator {
+ public:
+  FileAllocateResult Allocate(int64_t size) override {
+    FileAllocateResult result;
+    result.segment.fd = -1;
+    result.segment.offset = 0;
+    result.segment.requested_size = static_cast<size_t>(size);
+    result.segment.allocated_size = static_cast<size_t>(size);
+    return result;
+  }
+
+  FileFreeResult Free(const FileSegment&) override {
+    freed = true;
+    return FileFreeResult{};
+  }
+
+  bool freed{false};
+};
 
 constexpr uint64_t kMaxMemory = 64 * 1024 * 1024;
 
@@ -489,6 +510,131 @@ TEST_F(
         4096};
     EXPECT_THROW((void)future.get(), std::exception);
   }
+}
+
+TEST_F(
+    BufferManagerInternalsTest,
+    SpillReadFutureDestructorDrainsWithoutDecodingOrPoolAllocation) {
+  constexpr size_t kSize = 4096;
+  auto leaf = root_->addLeafChild("spill-read-drain");
+  compress::CompressionConfig config;
+  config.kind = compress::CompressionKind::kNone;
+  auto compression = std::make_shared<compress::CompressionManager>(config);
+
+  {
+    auto allocator = std::make_shared<TrackingSegmentAllocator>();
+    bool taskExecuted = false;
+    bool observedSegmentFreedDuringWait = false;
+    bool rawBufferReleased = false;
+    std::array<char, kSize> raw{};
+    auto record = compression->BuildSpillRecord(std::span<const char>(raw));
+    auto scratch = std::move(record.record);
+
+    {
+      auto deferred = std::async(std::launch::deferred, [&]() -> IoResult {
+        taskExecuted = true;
+        observedSegmentFreedDuringWait = allocator->freed;
+        IoResult io;
+        io.bytes = scratch.length();
+        io.buffer = IoBuffer::fromOwned(
+            scratch.data(),
+            scratch.size(),
+            0,
+            scratch.length(),
+            [&](char*) noexcept { rawBufferReleased = true; });
+        return io;
+      });
+      auto memory = makeBlock(kSize);
+      memory.allocationPool = leaf;
+      memory.segment.emplace(
+          allocator->Allocate(record.physicalSize).segment, allocator);
+      memory.prefetchFuture.emplace(
+          std::move(deferred), compression, leaf.get(), kSize);
+      EXPECT_FALSE(taskExecuted);
+    }
+
+    EXPECT_TRUE(taskExecuted);
+    EXPECT_FALSE(observedSegmentFreedDuringWait);
+    EXPECT_TRUE(allocator->freed);
+    EXPECT_TRUE(rawBufferReleased);
+    EXPECT_EQ(0, leaf->usedBytes());
+    EXPECT_EQ(0, leaf->peakBytes());
+  }
+
+  {
+    bool taskExecuted = false;
+    {
+      auto deferred = std::async(std::launch::deferred, [&]() -> IoResult {
+        taskExecuted = true;
+        throw std::runtime_error("injected");
+      });
+      SpillReadFuture future{
+          std::move(deferred), compression, leaf.get(), kSize};
+      EXPECT_FALSE(taskExecuted);
+    }
+    EXPECT_TRUE(taskExecuted);
+  }
+  {
+    std::future<IoResult> rawFuture;
+    {
+      std::promise<IoResult> promise;
+      rawFuture = promise.get_future();
+    }
+    SpillReadFuture future{
+        std::move(rawFuture), compression, leaf.get(), kSize};
+  }
+  EXPECT_EQ(0, leaf->peakBytes());
+  EXPECT_EQ(0, leaf->usedBytes());
+}
+
+TEST_F(
+    BufferManagerInternalsTest,
+    SpillReadFutureMoveAssignDrainsPreviousFutureBeforeReplacing) {
+  constexpr size_t kSize = 4096;
+  auto leaf = root_->addLeafChild("spill-read-move-assign");
+  compress::CompressionConfig config;
+  config.kind = compress::CompressionKind::kNone;
+  auto compression = std::make_shared<compress::CompressionManager>(config);
+  std::array<char, kSize> raw;
+  raw.fill('z');
+  auto record = compression->BuildSpillRecord(std::span<const char>(raw));
+  std::promise<IoResult> promise2;
+  IoResult io;
+  io.bytes = record.physicalSize;
+  io.buffer = std::move(record.record);
+  promise2.set_value(std::move(io));
+
+  bool firstTaskExecuted = false;
+  bool firstBufferReleased = false;
+  auto record1 = compression->BuildSpillRecord(std::span<const char>(raw));
+  auto scratch1 = std::move(record1.record);
+  auto deferred1 = std::async(std::launch::deferred, [&]() -> IoResult {
+    firstTaskExecuted = true;
+    IoResult firstIo;
+    firstIo.bytes = scratch1.length();
+    firstIo.buffer = IoBuffer::fromOwned(
+        scratch1.data(),
+        scratch1.size(),
+        0,
+        scratch1.length(),
+        [&](char*) noexcept { firstBufferReleased = true; });
+    return firstIo;
+  });
+  SpillReadFuture target{std::move(deferred1), compression, leaf.get(), kSize};
+  SpillReadFuture replacement{
+      promise2.get_future(), compression, leaf.get(), kSize};
+  EXPECT_FALSE(firstTaskExecuted);
+
+  target = std::move(replacement);
+  EXPECT_TRUE(firstTaskExecuted);
+  EXPECT_TRUE(firstBufferReleased);
+  EXPECT_EQ(0, leaf->peakBytes());
+
+  auto result = target.get();
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(kSize, result.rawBytes);
+  ASSERT_EQ(kSize, result.io.buffer.length());
+  EXPECT_EQ(0, std::memcmp(raw.data(), result.io.buffer.data(), kSize));
 }
 
 TEST_F(BufferManagerInternalsTest, SpillWriteFutureCompletesToResult) {

@@ -141,6 +141,34 @@ SpillReadFuture::SpillReadFuture(
   BOLT_CHECK_NOT_NULL(pool_);
 }
 
+SpillReadFuture::~SpillReadFuture() noexcept {
+  waitNoDecode();
+}
+
+SpillReadFuture& SpillReadFuture::operator=(SpillReadFuture&& other) noexcept {
+  if (this != &other) {
+    waitNoDecode();
+    rawFuture_ = std::move(other.rawFuture_);
+    compression_ = std::move(other.compression_);
+    pool_ = std::exchange(other.pool_, nullptr);
+    expectedRawSize_ = std::exchange(other.expectedRawSize_, 0);
+    blockId_ = std::exchange(other.blockId_, 0);
+  }
+  return *this;
+}
+
+void SpillReadFuture::waitNoDecode() noexcept {
+  if (!rawFuture_.valid()) {
+    return;
+  }
+  // Wait for in-flight I/O completion without decoding or allocating from
+  // MemoryPool before the backing file segment can be freed or closed.
+  try {
+    (void)rawFuture_.get();
+  } catch (...) {
+  }
+}
+
 SpillReadResult SpillReadFuture::get() {
   const auto waitStart = std::chrono::steady_clock::now();
   auto raw = rawFuture_.get();

@@ -103,9 +103,19 @@ class SpillReadFuture {
       size_t expectedRawSize,
       uint64_t blockId = 0);
 
+  ~SpillReadFuture() noexcept;
+
+  SpillReadFuture(SpillReadFuture&&) noexcept = default;
+  SpillReadFuture& operator=(SpillReadFuture&& other) noexcept;
+
+  SpillReadFuture(const SpillReadFuture&) = delete;
+  SpillReadFuture& operator=(const SpillReadFuture&) = delete;
+
   SpillReadResult get();
 
  private:
+  void waitNoDecode() noexcept;
+
   std::future<IoResult> rawFuture_;
   std::shared_ptr<compress::CompressionManager> compression_;
   MemoryPool* pool_{nullptr};
