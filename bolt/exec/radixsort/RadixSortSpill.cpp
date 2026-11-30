@@ -825,8 +825,8 @@ namespace {
 class RadixSortSpillLogicalRunCore {
  public:
   RadixSortSpillLogicalRunCore(
-      RadixSortSpillRun run,
       RadixSortSpillSectionMeta meta,
+      RadixSortSpillRun run,
       memory::MemoryPool* pool,
       bool spillUringEnabled,
       RadixSortSpillReadBufferCache* bufferCache)
@@ -961,25 +961,18 @@ struct SpillPayloadCursorState<true> {
   const uint64_t payloadFixedStride;
 };
 
-template <bool HasPayload>
+template <typename RunCore, bool HasPayload>
 class RadixSortFixedSpillMergeStream final
     : public RadixSortMergeStream,
       private SpillPayloadCursorState<HasPayload> {
  public:
-  RadixSortFixedSpillMergeStream(
-      RadixSortSpillRun run,
+  template <typename... Args>
+  explicit RadixSortFixedSpillMergeStream(
       RadixSortSpillSectionMeta meta,
-      memory::MemoryPool* pool,
-      bool spillUringEnabled,
-      RadixSortSpillReadBufferCache* bufferCache)
+      Args&&... args)
       : RadixSortMergeStream(meta.keyLayout, meta.wireKeyRecordSize),
         SpillPayloadCursorState<HasPayload>(meta.payloadFixedSize),
-        core_(
-            std::move(run),
-            std::move(meta),
-            pool,
-            spillUringEnabled,
-            bufferCache) {
+        core_(std::move(meta), std::forward<Args>(args)...) {
     BOLT_CHECK(!core_.meta().keyLayout.isVariable());
     BOLT_CHECK_EQ(core_.meta().hasPayload, HasPayload);
     loadBatch();
@@ -1047,11 +1040,11 @@ class RadixSortFixedSpillMergeStream final
     }
   }
 
-  RadixSortSpillLogicalRunCore core_;
+  RunCore core_;
   const char* keyRecordsEnd_{nullptr};
 };
 
-template <bool HasPayload>
+template <typename RunCore, bool HasPayload>
 class RadixSortVariableSpillMergeStream final
     : public RadixSortVariableMergeStream,
       private SpillPayloadCursorState<HasPayload> {
@@ -1063,20 +1056,13 @@ class RadixSortVariableSpillMergeStream final
   using Traits = RadixSortKeyTraits<Kind::value>;
 
  public:
-  RadixSortVariableSpillMergeStream(
-      RadixSortSpillRun run,
+  template <typename... Args>
+  explicit RadixSortVariableSpillMergeStream(
       RadixSortSpillSectionMeta meta,
-      memory::MemoryPool* pool,
-      bool spillUringEnabled,
-      RadixSortSpillReadBufferCache* bufferCache)
+      Args&&... args)
       : RadixSortVariableMergeStream(meta.keyLayout, meta.wireKeyRecordSize),
         SpillPayloadCursorState<HasPayload>(meta.payloadFixedSize),
-        core_(
-            std::move(run),
-            std::move(meta),
-            pool,
-            spillUringEnabled,
-            bufferCache) {
+        core_(std::move(meta), std::forward<Args>(args)...) {
     BOLT_CHECK(
         core_.meta().keyLayout.kind() == Kind::value,
         "Radix sort variable spill stream layout mismatch");
@@ -1179,11 +1165,30 @@ class RadixSortVariableSpillMergeStream final
     }
   }
 
-  RadixSortSpillLogicalRunCore core_;
+  RunCore core_;
   const char* keyRecordsEnd_{nullptr};
   const char* keyHeapEnd_{nullptr};
 };
 
+template <typename RunCore, typename... Args>
+std::unique_ptr<RadixSortMergeStream> makeSpillMergeStream(
+    RadixSortSpillSectionMeta meta,
+    Args&&... args) {
+  if (meta.keyLayout.isVariable()) {
+    if (meta.hasPayload) {
+      return std::make_unique<RadixSortVariableSpillMergeStream<RunCore, true>>(
+          std::move(meta), std::forward<Args>(args)...);
+    }
+    return std::make_unique<RadixSortVariableSpillMergeStream<RunCore, false>>(
+        std::move(meta), std::forward<Args>(args)...);
+  }
+  if (meta.hasPayload) {
+    return std::make_unique<RadixSortFixedSpillMergeStream<RunCore, true>>(
+        std::move(meta), std::forward<Args>(args)...);
+  }
+  return std::make_unique<RadixSortFixedSpillMergeStream<RunCore, false>>(
+      std::move(meta), std::forward<Args>(args)...);
+}
 } // namespace
 
 std::unique_ptr<RadixSortMergeStream> makeRadixSortMemoryRunMergeStream(
@@ -1202,30 +1207,8 @@ std::unique_ptr<RadixSortMergeStream> makeRadixSortSpillMergeStream(
     RadixSortSpillReadBufferCache* bufferCache) {
   auto cleanupFilesOnError =
       folly::makeGuard([&run]() { cleanupSpillFilesNoThrow(run.files); });
-  std::unique_ptr<RadixSortMergeStream> stream;
-  if (meta.keyLayout.isVariable()) {
-    if (meta.hasPayload) {
-      stream = std::make_unique<RadixSortVariableSpillMergeStream<true>>(
-          std::move(run),
-          std::move(meta),
-          pool,
-          spillUringEnabled,
-          bufferCache);
-    } else {
-      stream = std::make_unique<RadixSortVariableSpillMergeStream<false>>(
-          std::move(run),
-          std::move(meta),
-          pool,
-          spillUringEnabled,
-          bufferCache);
-    }
-  } else if (meta.hasPayload) {
-    stream = std::make_unique<RadixSortFixedSpillMergeStream<true>>(
-        std::move(run), std::move(meta), pool, spillUringEnabled, bufferCache);
-  } else {
-    stream = std::make_unique<RadixSortFixedSpillMergeStream<false>>(
-        std::move(run), std::move(meta), pool, spillUringEnabled, bufferCache);
-  }
+  auto stream = makeSpillMergeStream<RadixSortSpillLogicalRunCore>(
+      std::move(meta), std::move(run), pool, spillUringEnabled, bufferCache);
   cleanupFilesOnError.dismiss();
   return stream;
 }
