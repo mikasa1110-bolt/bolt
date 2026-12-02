@@ -22,6 +22,7 @@
 #include <bit>
 #include <cmath>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -4027,58 +4028,35 @@ TEST_F(
     RadixSortBufferTest,
     outputStageReplacementReaderFailurePropagatesAndCleansNewFile) {
   auto input = makeKeyPayloadIdRows({1, 3, 5, 2, 4, 6});
-  auto spillDirectory = exec::test::TempDirectoryPath::create();
-  bool corruptOutputFile = false;
-  std::filesystem::path outputFile;
-  auto config = spillConfig(
-      spillDirectory->path,
-      "none",
-      [&](uint64_t) {
-        if (!corruptOutputFile || !outputFile.empty()) {
-          return;
-        }
-        for (const auto& file :
-             std::filesystem::directory_iterator(spillDirectory->path)) {
-          if (file.path().filename().string().find("-output") !=
-              std::string::npos) {
-            outputFile = file.path();
-            std::filesystem::resize_file(outputFile, 1);
-            return;
-          }
-        }
-      },
-      /*maxFileSize=*/0,
-      /*writeBufferSize=*/64);
-
-  std::vector<std::filesystem::path> diskFiles;
-  {
-    RadixSortBuffer buffer(
-        std::static_pointer_cast<const RowType>(input->type()),
-        {0},
-        {SortComparatorOracle::makeSortFlags(true, true)},
-        pool(),
-        &config);
+  for (const bool missingFile : {false, true}) {
+    SCOPED_TRACE(missingFile);
+    SpillContext spill(*this, input);
+    auto& buffer = spill.buffer;
     addInputRuns(buffer, input, {{3, true}, {3, false}});
-    ASSERT_TRUE(buffer.spilledStats());
-    for (const auto& file :
-         std::filesystem::directory_iterator(spillDirectory->path)) {
-      diskFiles.push_back(file.path());
-    }
-    ASSERT_EQ(diskFiles.size(), 1);
+    auto files = std::filesystem::directory_iterator(spill.directory->path);
+    ASSERT_NE(files, std::filesystem::directory_iterator{});
+    const auto sourceFile = files->path();
     buffer.noMoreInput();
+    buffer.spill();
 
-    corruptOutputFile = true;
-    EXPECT_NO_THROW(buffer.spill());
-    EXPECT_FALSE(outputFile.empty());
-    EXPECT_TRUE(std::filesystem::exists(outputFile));
-    EXPECT_TRUE(std::filesystem::exists(diskFiles.front()));
-    EXPECT_TRUE(buffer.spillReadStats().has_value());
+    std::filesystem::path replacementFile;
+    for (const auto& file :
+         std::filesystem::directory_iterator(spill.directory->path)) {
+      if (file.path() != sourceFile) {
+        replacementFile = file.path();
+      }
+    }
+    ASSERT_FALSE(replacementFile.empty());
+    ASSERT_TRUE(std::filesystem::exists(sourceFile));
+    if (missingFile) {
+      ASSERT_TRUE(std::filesystem::remove(replacementFile));
+    } else {
+      std::filesystem::resize_file(replacementFile, 1);
+    }
     EXPECT_THROW(buffer.getOutput(1), BoltException);
-    EXPECT_FALSE(std::filesystem::exists(outputFile));
-    EXPECT_FALSE(std::filesystem::exists(diskFiles.front()));
     EXPECT_FALSE(buffer.spillReadStats().has_value());
+    EXPECT_TRUE(std::filesystem::is_empty(spill.directory->path));
   }
-  EXPECT_TRUE(std::filesystem::is_empty(spillDirectory->path));
 }
 
 TEST_F(RadixSortBufferTest, destructionCleansOwnedAndMergeStreamFiles) {
@@ -4112,6 +4090,28 @@ TEST_F(RadixSortBufferTest, destructionCleansOwnedAndMergeStreamFiles) {
     EXPECT_FALSE(std::filesystem::is_empty(spillDirectory->path));
   }
   EXPECT_TRUE(std::filesystem::is_empty(spillDirectory->path));
+}
+
+TEST_F(
+    RadixSortBufferTest,
+    destructionCleansPendingReplacementAndActiveStreams) {
+  auto input = makeKeyPayloadIdRows({1, 3, 5, 2, 4, 6});
+  std::shared_ptr<exec::test::TempDirectoryPath> directory;
+  {
+    SpillContext spill(*this, input);
+    directory = spill.directory;
+    auto& buffer = spill.buffer;
+    addInputRuns(buffer, input, {{3, true}, {3, false}});
+    buffer.noMoreInput();
+    ASSERT_NE(buffer.getOutput(1), nullptr);
+    buffer.spill();
+    EXPECT_EQ(
+        std::distance(
+            std::filesystem::directory_iterator(directory->path),
+            std::filesystem::directory_iterator{}),
+        2);
+  }
+  EXPECT_TRUE(std::filesystem::is_empty(directory->path));
 }
 
 TEST_F(RadixSortBufferTest, outputStageSpillWithoutPayload) {

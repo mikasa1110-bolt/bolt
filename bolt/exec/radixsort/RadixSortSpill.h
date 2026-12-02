@@ -223,9 +223,14 @@ class RadixSortMergeStream {
       uint32_t recordStride)
       : recordStride_(recordStride),
         hasPayload_(keyLayout.hasPayload()),
+        keyLayoutKind_(keyLayout.kind()),
         payloadOffset_(keyLayout.payloadOffset().value_or(0)) {}
 
   virtual ~RadixSortMergeStream() = default;
+
+  RadixSortKeyLayoutKind keyLayoutKind() const {
+    return keyLayoutKind_;
+  }
 
   const char* key() const {
     return key_;
@@ -261,6 +266,7 @@ class RadixSortMergeStream {
  protected:
   const uint32_t recordStride_;
   const bool hasPayload_;
+  const RadixSortKeyLayoutKind keyLayoutKind_;
   const uint32_t payloadOffset_;
   const char* key_{nullptr};
   char* payload_{nullptr};
@@ -382,10 +388,7 @@ class RadixSortMerger {
       RadixSortKeyLayout keyLayout,
       std::vector<std::unique_ptr<RadixSortMergeStream>> streams,
       std::optional<size_t> memoryIndex = std::nullopt,
-      std::unique_ptr<RadixSortSpillReadBufferCache> bufferCache = nullptr,
       const RadixSortKeyCodec* keyCodec = nullptr);
-
-  ~RadixSortMerger();
 
   vector_size_t collectRows(
       vector_size_t count,
@@ -403,17 +406,13 @@ class RadixSortMerger {
   std::optional<uint64_t> memoryPosition() const;
 
   bool hasPendingMemoryReplacement() const {
-    return pendingMemoryReplacement_ != nullptr;
+    return pendingStreamIndex_.has_value();
   }
 
-  void finishMemoryReplacement();
+  /// Keep the memory stream's slot while its remaining rows are on disk.
+  void detachMemoryStream();
 
-  void replaceMemory(
-      RadixSortSpillRun run,
-      RadixSortSpillSectionMeta meta,
-      memory::MemoryPool* pool,
-      bool spillUringEnabled,
-      folly::FunctionRef<void()> releaseMemory);
+  void finishMemoryReplacement(std::unique_ptr<RadixSortMergeStream> stream);
 
   void removeMemory();
 
@@ -470,27 +469,7 @@ class RadixSortMerger {
       const RadixSortMergeStream& stream,
       EncodedKeyView& view) const;
 
-  void validateVariableStreams() const;
-
-  struct PendingMemoryReplacement {
-    PendingMemoryReplacement(
-        size_t index,
-        RadixSortSpillRun run,
-        RadixSortSpillSectionMeta meta,
-        memory::MemoryPool* pool,
-        bool spillUringEnabled)
-        : index(index),
-          run(std::move(run)),
-          meta(std::move(meta)),
-          pool(pool),
-          spillUringEnabled(spillUringEnabled) {}
-
-    size_t index;
-    RadixSortSpillRun run;
-    RadixSortSpillSectionMeta meta;
-    memory::MemoryPool* pool;
-    bool spillUringEnabled;
-  };
+  static void validateVariableStream(const RadixSortMergeStream& stream);
 
   static int32_t parent(int32_t node) {
     return (node - 1) / 2;
@@ -513,13 +492,12 @@ class RadixSortMerger {
     CompareVariableKeys variable;
   } compare_;
   uint32_t variableSuffixSkip_{0};
-  std::unique_ptr<RadixSortSpillReadBufferCache> bufferCache_;
   std::vector<std::unique_ptr<RadixSortMergeStream>> streams_;
   std::optional<size_t> memoryIndex_;
+  std::optional<size_t> pendingStreamIndex_;
   std::vector<StreamIndex> losers_;
   StreamIndex lastIndex_{kEmpty};
   int32_t firstStream_{0};
-  std::unique_ptr<PendingMemoryReplacement> pendingMemoryReplacement_;
 };
 
 } // namespace bytedance::bolt::exec::radixsort

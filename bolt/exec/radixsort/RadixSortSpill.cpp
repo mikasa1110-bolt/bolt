@@ -1343,18 +1343,20 @@ RadixSortMerger::RadixSortMerger(
     RadixSortKeyLayout keyLayout,
     std::vector<std::unique_ptr<RadixSortMergeStream>> streams,
     std::optional<size_t> memoryIndex,
-    std::unique_ptr<RadixSortSpillReadBufferCache> bufferCache,
     const RadixSortKeyCodec* keyCodec)
     : keyLayout_(std::move(keyLayout)),
       keyCodec_(keyCodec),
-      bufferCache_(std::move(bufferCache)),
       streams_(std::move(streams)),
       memoryIndex_(memoryIndex) {
   if (keyLayout_.isVariable()) {
     compare_.variable = compareVariableKeysForLayout(keyLayout_.kind());
     variableSuffixSkip_ =
         keyLayout_.inlineCapacity() - keyLayout_.heapKeyOffset();
-    validateVariableStreams();
+    for (const auto& stream : streams_) {
+      if (stream != nullptr) {
+        validateVariableStream(*stream);
+      }
+    }
   } else {
     compare_.fixed = compareFixedKeysForLayout(keyLayout_.kind());
   }
@@ -1362,12 +1364,6 @@ RadixSortMerger::RadixSortMerger(
     BOLT_CHECK_LT(*memoryIndex_, streams_.size());
   }
   resetSelection();
-}
-
-RadixSortMerger::~RadixSortMerger() {
-  if (pendingMemoryReplacement_ != nullptr) {
-    cleanupSpillFilesNoThrow(pendingMemoryReplacement_->run.files);
-  }
 }
 
 void RadixSortMerger::resetSelection() {
@@ -1416,61 +1412,26 @@ std::optional<uint64_t> RadixSortMerger::memoryPosition() const {
       .position();
 }
 
-void RadixSortMerger::replaceMemory(
-    RadixSortSpillRun run,
-    RadixSortSpillSectionMeta meta,
-    memory::MemoryPool* pool,
-    bool spillUringEnabled,
-    folly::FunctionRef<void()> releaseMemory) {
-  auto cleanupFilesOnError =
-      folly::makeGuard([&run]() { cleanupSpillFilesNoThrow(run.files); });
-  BOLT_CHECK(
-      pendingMemoryReplacement_ == nullptr,
-      "Radix memory replacement is already pending");
+void RadixSortMerger::detachMemoryStream() {
   BOLT_CHECK(memoryIndex_.has_value(), "Missing radix memory merge stream");
-  BOLT_CHECK(!run.files.empty(), "Radix sort spill run has no files");
-  BOLT_CHECK(
-      meta.keyLayout.kind() == keyLayout_.kind(),
-      "Radix sort replacement stream layout mismatch");
-
-  const auto index = *memoryIndex_;
-  streams_[index].reset();
+  streams_[*memoryIndex_].reset();
+  pendingStreamIndex_ = memoryIndex_;
   memoryIndex_.reset();
-  try {
-    releaseMemory();
-    pendingMemoryReplacement_ = std::make_unique<PendingMemoryReplacement>(
-        index, std::move(run), std::move(meta), pool, spillUringEnabled);
-  } catch (...) {
-    streams_.clear();
-    losers_.clear();
-    lastIndex_ = kEmpty;
-    throw;
-  }
-  cleanupFilesOnError.dismiss();
 }
 
-void RadixSortMerger::finishMemoryReplacement() {
-  if (pendingMemoryReplacement_ == nullptr) {
-    return;
+void RadixSortMerger::finishMemoryReplacement(
+    std::unique_ptr<RadixSortMergeStream> stream) {
+  BOLT_CHECK(pendingStreamIndex_.has_value(), "No pending radix memory stream");
+  BOLT_CHECK_NOT_NULL(stream);
+  BOLT_CHECK(
+      stream->keyLayoutKind() == keyLayout_.kind(),
+      "Radix sort replacement stream layout mismatch");
+  if (keyLayout_.isVariable()) {
+    validateVariableStream(*stream);
   }
-  auto& pending = *pendingMemoryReplacement_;
-  BOLT_DCHECK_LT(pending.index, streams_.size());
-  try {
-    streams_[pending.index] = makeRadixSortSpillMergeStream(
-        std::move(pending.run),
-        std::move(pending.meta),
-        pending.pool,
-        pending.spillUringEnabled,
-        bufferCache_.get());
-    pendingMemoryReplacement_.reset();
-    resetSelection();
-  } catch (...) {
-    pendingMemoryReplacement_.reset();
-    streams_.clear();
-    losers_.clear();
-    lastIndex_ = kEmpty;
-    throw;
-  }
+  resetSelection();
+  streams_[*pendingStreamIndex_] = std::move(stream);
+  pendingStreamIndex_.reset();
 }
 
 void RadixSortMerger::removeMemory() {
@@ -1491,6 +1452,8 @@ vector_size_t RadixSortMerger::collectRows(
   if (count == 0) {
     return 0;
   }
+  BOLT_CHECK(
+      !hasPendingMemoryReplacement(), "Radix replacement stream is pending");
   BOLT_CHECK(
       !streams_.empty(), "Radix sort merger exhausted before requested rows");
   BOLT_CHECK(
@@ -1782,15 +1745,11 @@ void RadixSortMerger::captureSelectedView(
       static_cast<const RadixSortVariableMergeStream&>(stream).encodedSuffix();
 }
 
-void RadixSortMerger::validateVariableStreams() const {
-  for (const auto& stream : streams_) {
-    if (stream == nullptr) {
-      continue;
-    }
-    BOLT_CHECK_NOT_NULL(
-        dynamic_cast<const RadixSortVariableMergeStream*>(stream.get()),
-        "Variable radix sort merger requires variable merge streams");
-  }
+void RadixSortMerger::validateVariableStream(
+    const RadixSortMergeStream& stream) {
+  BOLT_CHECK_NOT_NULL(
+      dynamic_cast<const RadixSortVariableMergeStream*>(&stream),
+      "Variable radix sort merger requires variable merge streams");
 }
 
 uint64_t RadixSortMerger::getSpillReadTime() const {

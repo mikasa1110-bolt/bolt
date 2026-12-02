@@ -4362,12 +4362,6 @@ TEST_F(RadixSortSpillSectionsTest, mergerRejectsStreamIndexSentinelCollision) {
 TEST_F(RadixSortSpillSectionsTest, mergerRejectsInvalidMemoryOperations) {
   const auto layout =
       RadixSortKeyLayout::fromKind(RadixSortKeyLayoutKind::kKeyOnlyFixed8);
-  const auto makeMergerWithoutMemory = [&]() {
-    std::vector<std::unique_ptr<RadixSortMergeStream>> streams;
-    streams.push_back(std::make_unique<BoundaryTestMergeStream>(
-        layout, std::vector<uint8_t>{1}, std::vector<size_t>{}));
-    return std::make_unique<RadixSortMerger>(layout, std::move(streams));
-  };
   {
     std::vector<std::unique_ptr<RadixSortMergeStream>> streams;
     streams.push_back(std::make_unique<BoundaryTestMergeStream>(
@@ -4375,39 +4369,15 @@ TEST_F(RadixSortSpillSectionsTest, mergerRejectsInvalidMemoryOperations) {
     EXPECT_THROW(RadixSortMerger(layout, std::move(streams), 1), BoltException);
   }
   {
-    auto merger = makeMergerWithoutMemory();
-    EXPECT_THROW(merger->removeMemory(), BoltException);
-  }
-  {
-    auto merger = makeMergerWithoutMemory();
-    EXPECT_THROW(
-        merger->replaceMemory(
-            {},
-            RadixSortSpillSectionMeta::create(layout, nullptr),
-            pool_.get(),
-            false,
-            []() noexcept {}),
-        BoltException);
-  }
-  {
-    auto merger = makeMergerWithoutMemory();
-    RadixSortRunStorage storage(pool_.get(), layout);
-    appendPhysicalKey(storage, fixed8Key(1));
-    auto files = spillRunFiles(storage, nullptr, 1 << 20);
-    const auto path = files.front().path;
-    bool released = false;
-    EXPECT_THROW(
-        merger->replaceMemory(
-            RadixSortSpillRun{std::move(files)},
-            RadixSortSpillSectionMeta::create(layout, nullptr),
-            pool_.get(),
-            false,
-            [&]() noexcept { released = true; }),
-        BoltException);
-    EXPECT_FALSE(released);
+    std::vector<std::unique_ptr<RadixSortMergeStream>> streams;
+    streams.push_back(std::make_unique<BoundaryTestMergeStream>(
+        layout, std::vector<uint8_t>{1}, std::vector<size_t>{}));
+    RadixSortMerger merger(layout, std::move(streams));
+    EXPECT_THROW(merger.removeMemory(), BoltException);
+    EXPECT_THROW(merger.detachMemoryStream(), BoltException);
     std::array<const char*, 1> keys{};
     EXPECT_EQ(
-        merger->collectRows(
+        merger.collectRows(
             1,
             keys.data(),
             nullptr,
@@ -4415,30 +4385,29 @@ TEST_F(RadixSortSpillSectionsTest, mergerRejectsInvalidMemoryOperations) {
             [](vector_size_t) {}),
         1);
     EXPECT_EQ(loadUnaligned<uint64_t>(keys[0]), uint64_t{1} << 56);
-    EXPECT_FALSE(std::filesystem::exists(path));
   }
   {
     RadixSortRunStorage storage(pool_.get(), layout);
     appendPhysicalKey(storage, fixed8Key(1));
     std::vector<std::unique_ptr<RadixSortMergeStream>> streams;
-    streams.push_back(std::make_unique<RadixSortMemoryRunMergeStream>(storage));
+    streams.push_back(makeRadixSortMemoryRunMergeStream(storage));
     RadixSortMerger merger(layout, std::move(streams), 0);
     EXPECT_THROW(merger.removeMemory(), BoltException);
-  }
-  {
-    RadixSortRunStorage storage(pool_.get(), layout);
-    appendPhysicalKey(storage, fixed8Key(1));
-    std::vector<std::unique_ptr<RadixSortMergeStream>> streams;
-    streams.push_back(std::make_unique<RadixSortMemoryRunMergeStream>(storage));
-    RadixSortMerger merger(layout, std::move(streams), 0);
     EXPECT_THROW(
-        merger.replaceMemory(
-            {},
-            RadixSortSpillSectionMeta::create(layout, nullptr),
-            pool_.get(),
-            false,
-            []() noexcept {}),
+        merger.finishMemoryReplacement(
+            makeRadixSortMemoryRunMergeStream(storage)),
         BoltException);
+    merger.detachMemoryStream();
+    EXPECT_THROW(merger.detachMemoryStream(), BoltException);
+    EXPECT_THROW(merger.finishMemoryReplacement(nullptr), BoltException);
+    RadixSortRunStorage otherLayout(
+        pool_.get(),
+        RadixSortKeyLayout::fromKind(RadixSortKeyLayoutKind::kKeyOnlyFixed16));
+    EXPECT_THROW(
+        merger.finishMemoryReplacement(
+            makeRadixSortMemoryRunMergeStream(otherLayout)),
+        BoltException);
+    EXPECT_TRUE(merger.hasPendingMemoryReplacement());
   }
 }
 
@@ -4499,73 +4468,19 @@ TEST_F(RadixSortSpillSectionsTest, mergerReplacesMemoryAndResetsSelection) {
   for (const auto key : {uint64_t{5}, uint64_t{8}}) {
     appendPhysicalKey(suffixStorage, fixed8Key(key));
   }
-  auto suffixFiles = spillRunFiles(suffixStorage, nullptr, /*maxFileSize=*/1);
-  ASSERT_EQ(suffixFiles.size(), 1);
-  merger.replaceMemory(
-      RadixSortSpillRun{std::move(suffixFiles)},
-      RadixSortSpillSectionMeta::create(keyLayout, nullptr),
-      pool_.get(),
-      false,
-      [&memoryStorage]() noexcept { memoryStorage.clear(); });
+  merger.detachMemoryStream();
+  memoryStorage.clear();
 
   EXPECT_EQ(memoryStorage.allocatedBytes(), 0);
   EXPECT_FALSE(merger.memoryPosition());
   EXPECT_TRUE(merger.hasPendingMemoryReplacement());
   EXPECT_EQ(leftPtr->position(), leftPosition);
   EXPECT_EQ(rightPtr->position(), rightPosition);
-  merger.finishMemoryReplacement();
+  merger.finishMemoryReplacement(
+      std::make_unique<TrackingStorageMergeStream>(suffixStorage));
   EXPECT_FALSE(merger.hasPendingMemoryReplacement());
   EXPECT_EQ(collect(5), 5);
   EXPECT_EQ(outputRows, 9);
-}
-
-TEST_F(
-    RadixSortSpillSectionsTest,
-    failedMemoryReplacementClearsStreamsAndFiles) {
-  const auto layout =
-      RadixSortKeyLayout::fromKind(RadixSortKeyLayoutKind::kKeyOnlyFixed8);
-  for (const auto corruptHeader : {false, true}) {
-    SCOPED_TRACE(corruptHeader);
-    RadixSortRunStorage storage(pool_.get(), layout);
-    appendPhysicalKey(storage, fixed8Key(1));
-    auto files = spillRunFiles(storage, nullptr, 1 << 20);
-    const auto path = files.front().path;
-    const auto replacementPath = corruptHeader ? path : path + ".missing";
-    if (corruptHeader) {
-      std::filesystem::resize_file(path, kBlockHeaderSize - 1);
-    } else {
-      files.front().path = replacementPath;
-    }
-    std::vector<std::unique_ptr<RadixSortMergeStream>> streams;
-    streams.push_back(makeRadixSortMemoryRunMergeStream(storage));
-    RadixSortMerger merger(layout, std::move(streams), 0);
-    bool released = false;
-    merger.replaceMemory(
-        RadixSortSpillRun{std::move(files)},
-        RadixSortSpillSectionMeta::create(layout, nullptr),
-        pool_.get(),
-        false,
-        [&]() noexcept {
-          storage.clear();
-          released = true;
-        });
-    EXPECT_TRUE(released);
-    EXPECT_EQ(storage.allocatedBytes(), 0);
-    EXPECT_FALSE(merger.memoryPosition());
-    EXPECT_EQ(merger.getSpillReadTime(), 0);
-    EXPECT_THROW(merger.finishMemoryReplacement(), BoltException);
-    EXPECT_FALSE(merger.hasPendingMemoryReplacement());
-    EXPECT_FALSE(std::filesystem::exists(replacementPath));
-    std::array<const char*, 1> keys{};
-    EXPECT_THROW(
-        merger.collectRows(
-            1,
-            keys.data(),
-            nullptr,
-            std::span<EncodedKeyView>{},
-            [](vector_size_t) {}),
-        BoltException);
-  }
 }
 
 TEST_F(RadixSortSpillSectionsTest, mergerRemovesExhaustedMemoryStream) {

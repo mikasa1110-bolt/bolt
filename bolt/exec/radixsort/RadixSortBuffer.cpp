@@ -17,12 +17,15 @@
 #include "bolt/exec/radixsort/RadixSortBuffer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 
 #include <folly/ScopeGuard.h>
 
+#include "bolt/common/time/Timer.h"
 #include "bolt/exec/MemoryReclaimer.h"
 #include "bolt/exec/Operator.h"
 #include "bolt/exec/Spill.h"
@@ -90,16 +93,6 @@ void cleanupSpillRunsNoThrow(
   }
 }
 
-void appendSpillRun(
-    std::vector<RadixSortSpillRun>& spillRuns,
-    std::vector<RadixSortSpillFile>& files) {
-  if (files.empty()) {
-    return;
-  }
-  spillRuns.emplace_back();
-  spillRuns.back().files.swap(files);
-}
-
 template <TypeKind KIND>
 uint64_t fixedWidthValueBytes(vector_size_t rows) {
   if constexpr (KIND == TypeKind::UNKNOWN) {
@@ -160,6 +153,81 @@ bool maybeReserve(
 
 } // namespace
 
+RadixSortBuffer::FileSpillCore::~FileSpillCore() {
+  cleanupSpillRunsNoThrow(runs_);
+}
+
+uint64_t RadixSortBuffer::FileSpillCore::mergeReservationBytes() const {
+  const auto bytesPerRun = 2 * spillReadBytesPerRun(config_.compressionKind);
+  return checkedMultiply<uint64_t>(numRuns(), bytesPerRun).value_or(0);
+}
+
+RadixSortBuffer::SpillWriteResult RadixSortBuffer::FileSpillCore::writeRun(
+    const RadixSortRun& run,
+    uint64_t beginRow,
+    bool outputStage) {
+  RadixSortSpillWriter writer(
+      fmt::format(
+          "{}/{}{}",
+          config_.getSpillDirPathCb(),
+          config_.fileNamePrefix,
+          outputStage ? "-output" : ""),
+      config_,
+      memory::spillMemoryPool(),
+      &stats_);
+  const auto before = stats_.copy();
+  uint64_t elapsedUs = 0;
+  std::vector<RadixSortSpillFile> files;
+  {
+    MicrosecondTimer timer(&elapsedUs);
+    files =
+        writer.writeRun(*run.storage(), run.payloadLayout().get(), beginRow);
+  }
+  auto cleanupFiles =
+      folly::makeGuard([&] { cleanupSpillFilesNoThrow(files); });
+  BOLT_CHECK(!files.empty(), "Radix sort spill run has no files");
+  const auto after = stats_.copy();
+  const auto ioTimeUs = after.spillFlushTimeUs - before.spillFlushTimeUs +
+      after.spillWriteTimeUs - before.spillWriteTimeUs;
+  const auto readerBytes = outputStage
+      ? spillReaderAllocationBytes(
+            pool_,
+            writer.firstBlockUncompressedSize(),
+            writer.firstBlockStoredSize(),
+            config_.compressionKind,
+            config_.spillUringEnabled)
+      : 0;
+  runs_.emplace_back().files.swap(files);
+  cleanupFiles.dismiss();
+  return {
+      .inputBytes = writer.inputBytes(),
+      .serializationTimeUs = elapsedUs > ioTimeUs ? elapsedUs - ioTimeUs : 0,
+      .readerReservationBytes = readerBytes};
+}
+
+std::vector<std::unique_ptr<RadixSortMergeStream>>
+RadixSortBuffer::FileSpillCore::openStreams(
+    const RadixSortSpillSectionMeta& meta) {
+  auto runs = std::exchange(runs_, {});
+  auto cleanupUnopened =
+      folly::makeGuard([&] { cleanupSpillRunsNoThrow(runs); });
+  std::vector<std::unique_ptr<RadixSortMergeStream>> streams;
+  // prepareMerge may append the resident run to these streams.
+  streams.reserve(runs.size() + 1);
+  for (auto& run : runs) {
+    // Copy the metadata while the cleanup guard still owns this run's files.
+    auto streamMeta = meta;
+    streams.push_back(makeRadixSortSpillMergeStream(
+        std::move(run),
+        std::move(streamMeta),
+        pool_,
+        config_.spillUringEnabled,
+        &readBufferCache_));
+  }
+  cleanupUnopened.dismiss();
+  return streams;
+}
+
 RadixSortBuffer::RadixSortBuffer(
     const RowTypePtr& inputType,
     const std::vector<column_index_t>& sortColumnIndices,
@@ -207,12 +275,15 @@ RadixSortBuffer::RadixSortBuffer(
   keyType_ = ROW(std::move(keyNames), std::move(keyTypes));
   keyMayHaveNulls_.resize(keyType_->size(), 0);
   run_ = makeRun();
+  if (spillConfig_ != nullptr) {
+    spillBackend_.emplace(*spillConfig_, pool_, stats_);
+  }
 }
 
 RadixSortBuffer::~RadixSortBuffer() {
   merger_.reset();
   run_.reset();
-  cleanupSpillRunsNoThrow(spilledRuns_);
+  spillBackend_.reset();
   pool_->release();
 }
 
@@ -234,7 +305,7 @@ void RadixSortBuffer::noMoreInput() {
   }
   estimatedOutputRowSize_ = estimateOutputRowSize();
   noMoreInput_ = true;
-  if (!spilledRuns_.empty()) {
+  if (spillBackend_ && spillBackend_->numRuns() != 0) {
     prepareMerge();
   }
   pool_->release();
@@ -480,44 +551,27 @@ std::optional<uint64_t> RadixSortBuffer::estimateOutputRowSize() const {
 }
 
 void RadixSortBuffer::ensureMergeFits() {
-  if (spillConfig_ == nullptr || spilledRuns_.empty()) {
+  if (!spillBackend_) {
     return;
   }
-
-  uint64_t spillRunCount = 0;
-  for (const auto& spillRun : spilledRuns_) {
-    if (!spillRun.files.empty()) {
-      ++spillRunCount;
-    }
-  }
-  if (spillRunCount == 0) {
-    return;
-  }
-
-  const auto incrementBytes = checkedMultiply<uint64_t>(
-      spillRunCount, spillReadBytesPerRun(spillConfig_->compressionKind));
-  if (!incrementBytes.has_value() || *incrementBytes == 0) {
-    return;
-  }
-  const auto targetIncrementBytes =
-      checkedMultiply<uint64_t>(*incrementBytes, uint64_t{2});
-  if (!targetIncrementBytes.has_value() || *targetIncrementBytes == 0) {
+  const auto targetIncrementBytes = spillBackend_->mergeReservationBytes();
+  if (targetIncrementBytes == 0) {
     return;
   }
 
   const auto availableReservationBytes = static_cast<uint64_t>(
       std::max<int64_t>(pool_->availableReservation(), 0));
-  if (availableReservationBytes > *targetIncrementBytes) {
+  if (availableReservationBytes > targetIncrementBytes) {
     return;
   }
 
-  if (maybeReserve(pool_, *targetIncrementBytes, nonReclaimableSection_)) {
+  if (maybeReserve(pool_, targetIncrementBytes, nonReclaimableSection_)) {
     return;
   }
 
-  LOG(WARNING) << "Failed to reserve " << succinctBytes(*targetIncrementBytes)
+  LOG(WARNING) << "Failed to reserve " << succinctBytes(targetIncrementBytes)
                << " before preparing radix sort merge, spill runs: "
-               << spillRunCount << ", pool: " << pool_->name()
+               << spillBackend_->numRuns() << ", pool: " << pool_->name()
                << ", usage: " << succinctBytes(pool_->currentBytes())
                << ", reservation: " << succinctBytes(pool_->reservedBytes());
 }
@@ -535,7 +589,7 @@ void RadixSortBuffer::ensureOutputFits(vector_size_t batchSize) {
   }
   // Admission must finish before initializing a pending reader because it may
   // synchronously reclaim this buffer and replace the in-memory stream.
-  if (FOLLY_UNLIKELY(pendingSpillReaderBytes_ != 0)) {
+  if (FOLLY_UNLIKELY(pendingSpillReaderBytes_.has_value())) {
     finishPendingOutputSpill();
   }
 }
@@ -557,7 +611,8 @@ RadixSortBuffer::outputAdmissionEstimate(vector_size_t batchSize) {
   const auto outputBytes = checkedByteSize(*rowSize, rows, "output allocation");
   const auto outputGrowth = canReuseOutput(batchSize) ? 0 : outputBytes;
 
-  const auto needsMerge = merger_ != nullptr || pendingSpillReaderBytes_ != 0;
+  const auto needsMerge =
+      merger_ != nullptr || pendingSpillReaderBytes_.has_value();
   uint64_t scratchGrowth;
   if (!needsMerge) {
     scratchGrowth = run_->directOutputScratchAllocationBytes(batchSize);
@@ -585,9 +640,9 @@ RadixSortBuffer::outputAdmissionEstimate(vector_size_t batchSize) {
     }
   }
 
-  if (FOLLY_UNLIKELY(pendingSpillReaderBytes_ != 0)) {
+  if (FOLLY_UNLIKELY(pendingSpillReaderBytes_.has_value())) {
     scratchGrowth = checkedByteSum(
-        scratchGrowth, pendingSpillReaderBytes_, "merge output scratch");
+        scratchGrowth, *pendingSpillReaderBytes_, "merge output scratch");
   }
 
   return {outputGrowth, scratchGrowth};
@@ -707,75 +762,50 @@ void RadixSortBuffer::spill() {
 }
 
 void RadixSortBuffer::spillBuildingRun() {
-  if (run_->size() == 0) {
+  const auto runRows = run_->size();
+  if (runRows == 0) {
     return;
   }
-  const auto spillBegin = std::chrono::steady_clock::now();
-  run_->finalize();
-  const auto metrics = run_->metrics();
-  appendTimeUs_ += metrics.appendTimeUs;
-  sortTimeUs_ += metrics.sortTimeUs;
-  const auto mergeNullability = [](auto& target, const auto& source) {
-    if (target.empty()) {
-      target = source;
-      return;
-    }
-    for (uint32_t column = 0; column < target.size(); ++column) {
-      target[column] |= source[column];
-    }
-  };
-  if (run_->keyCodec_->hasSpecialValues()) {
-    auto flags = run_->keyCodec_->specialValueFlags();
-    if (spilledSpecialValueFlags_.empty()) {
-      spilledSpecialValueFlags_ = std::move(flags);
-    } else {
-      BOLT_CHECK_EQ(spilledSpecialValueFlags_.size(), flags.size());
-      for (uint32_t index = 0; index < flags.size(); ++index) {
-        spilledSpecialValueFlags_[index] |= flags[index];
+  uint64_t totalTimeUs = 0;
+  SpillWriteResult write;
+  {
+    MicrosecondTimer timer(&totalTimeUs);
+    run_->finalize();
+    const auto metrics = run_->metrics();
+    appendTimeUs_ += metrics.appendTimeUs;
+    sortTimeUs_ += metrics.sortTimeUs;
+    const auto mergeNullability = [](auto& target, const auto& source) {
+      if (target.empty()) {
+        target = source;
+        return;
+      }
+      for (uint32_t column = 0; column < target.size(); ++column) {
+        target[column] |= source[column];
+      }
+    };
+    if (run_->keyCodec_->hasSpecialValues()) {
+      auto flags = run_->keyCodec_->specialValueFlags();
+      if (spilledSpecialValueFlags_.empty()) {
+        spilledSpecialValueFlags_ = std::move(flags);
+      } else {
+        BOLT_CHECK_EQ(spilledSpecialValueFlags_.size(), flags.size());
+        for (uint32_t index = 0; index < flags.size(); ++index) {
+          spilledSpecialValueFlags_[index] |= flags[index];
+        }
       }
     }
-  }
-  mergeNullability(keyMayHaveNulls_, run_->keyMayHaveNulls());
-  mergeNullability(payloadMayHaveNulls_, run_->payloadMayHaveNulls());
-  if (run_->keyLayout().isVariable()) {
-    variableKeysFitRadixPrefix_ &= run_->variableKeysFitRadixPrefix();
-  }
-  const auto* storage = run_->storage();
-  const auto runRows = run_->size();
-  const auto runBytes = run_->estimatedOutputBytes();
-  storedRows_ += runRows;
-  storedBytes_ += runBytes;
+    mergeNullability(keyMayHaveNulls_, run_->keyMayHaveNulls());
+    mergeNullability(payloadMayHaveNulls_, run_->payloadMayHaveNulls());
+    if (run_->keyLayout().isVariable()) {
+      variableKeysFitRadixPrefix_ &= run_->variableKeysFitRadixPrefix();
+    }
+    const auto runBytes = run_->estimatedOutputBytes();
+    storedRows_ += runRows;
+    storedBytes_ += runBytes;
 
-  const auto directory = spillConfig_->getSpillDirPathCb();
-  RadixSortSpillWriter writer(
-      fmt::format("{}/{}", directory, spillConfig_->fileNamePrefix),
-      *spillConfig_,
-      memory::spillMemoryPool(),
-      &stats_);
-  const auto writeStatsBefore = stats_.copy();
-  const auto writeBegin = std::chrono::steady_clock::now();
-  auto files = writer.writeRun(*storage, run_->payloadLayout().get());
-  const auto writeEnd = std::chrono::steady_clock::now();
-  auto cleanupUncommittedFiles =
-      folly::makeGuard([&files]() { cleanupSpillFilesNoThrow(files); });
-  auto serializationTimeUs =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          writeEnd - writeBegin)
-          .count();
-  const auto spilledInputBytes = writer.inputBytes();
-  const auto writeStatsAfter = stats_.copy();
-  const auto writerTimeUs = writeStatsAfter.spillFlushTimeUs -
-      writeStatsBefore.spillFlushTimeUs + writeStatsAfter.spillWriteTimeUs -
-      writeStatsBefore.spillWriteTimeUs;
-  serializationTimeUs = serializationTimeUs > writerTimeUs
-      ? serializationTimeUs - writerTimeUs
-      : 0;
-  const auto totalTimeUs =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          writeEnd - spillBegin)
-          .count();
-  appendSpillRun(spilledRuns_, files);
-  cleanupUncommittedFiles.dismiss();
+    write = spillBackend_->writeRun(*run_, 0, /*outputStage=*/false);
+  }
+  const auto runSortTimeUs = run_->metrics().sortTimeUs;
   run_->clear();
   run_ = makeRun();
 
@@ -784,20 +814,20 @@ void RadixSortBuffer::spillBuildingRun() {
     auto locked = stats_.wlock();
     firstSpilledPartition = locked->spilledPartitions == 0;
     ++locked->spillRuns;
-    locked->spilledInputBytes += spilledInputBytes;
+    locked->spilledInputBytes += write.inputBytes;
     locked->spilledRows += runRows;
     BOLT_CHECK_LE(locked->spilledRows, inputRows_);
     locked->spilledPartitions = 1;
-    locked->spillSortTimeUs += metrics.sortTimeUs;
-    locked->spillSerializationTimeUs += serializationTimeUs;
+    locked->spillSortTimeUs += runSortTimeUs;
+    locked->spillSerializationTimeUs += write.serializationTimeUs;
     locked->spillTotalTimeUs += totalTimeUs;
   }
-  common::updateGlobalSpillMemoryBytes(spilledInputBytes);
-  common::updateGlobalSpillAppendStats(runRows, serializationTimeUs);
+  common::updateGlobalSpillMemoryBytes(write.inputBytes);
+  common::updateGlobalSpillAppendStats(runRows, write.serializationTimeUs);
   if (firstSpilledPartition) {
     common::incrementGlobalSpilledPartitionStats();
   }
-  common::updateGlobalSpillSortTime(metrics.sortTimeUs);
+  common::updateGlobalSpillSortTime(runSortTimeUs);
   common::updateGlobalSpillTotalTime(totalTimeUs);
 }
 
@@ -824,89 +854,36 @@ void RadixSortBuffer::spillMemoryRun() {
   BOLT_CHECK_LE(begin, end);
   BOLT_CHECK_LT(begin, end, "Radix memory spill has no remaining rows");
 
-  const auto keyLayout = run_->keyLayout();
-  const auto payloadLayout = run_->payloadLayout();
-  const auto spillBegin = std::chrono::steady_clock::now();
-  const auto directory = spillConfig_->getSpillDirPathCb();
-  RadixSortSpillWriter writer(
-      fmt::format("{}/{}-output", directory, spillConfig_->fileNamePrefix),
-      *spillConfig_,
-      memory::spillMemoryPool(),
-      &stats_);
-  const auto writeStatsBefore = stats_.copy();
-  const auto writeBegin = std::chrono::steady_clock::now();
-  auto files = writer.writeRun(*run_->storage(), payloadLayout.get(), begin);
-  const auto writeEnd = std::chrono::steady_clock::now();
-  const auto pendingSpillReaderBytes = spillReaderAllocationBytes(
-      pool_,
-      writer.firstBlockUncompressedSize(),
-      writer.firstBlockStoredSize(),
-      spillConfig_->compressionKind,
-      spillConfig_->spillUringEnabled);
-  auto cleanupUncommittedFiles =
-      folly::makeGuard([&files]() { cleanupSpillFilesNoThrow(files); });
-  auto serializationTimeUs =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          writeEnd - writeBegin)
-          .count();
-  const auto writeStatsAfter = stats_.copy();
-  const auto writerTimeUs = writeStatsAfter.spillFlushTimeUs -
-      writeStatsBefore.spillFlushTimeUs + writeStatsAfter.spillWriteTimeUs -
-      writeStatsBefore.spillWriteTimeUs;
-  serializationTimeUs = serializationTimeUs > writerTimeUs
-      ? serializationTimeUs - writerTimeUs
-      : 0;
-  const auto spilledInputBytes = writer.inputBytes();
-  const auto spilledRows = end - begin;
-  const auto totalTimeUs =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          writeEnd - spillBegin)
-          .count();
-
-  if (merger_ == nullptr) {
-    mergeKeyRows_.reset();
-    mergePayloadRows_.reset();
-    output_.reset();
-    run_->clear();
-    appendSpillRun(spilledRuns_, files);
-    cleanupUncommittedFiles.dismiss();
-  } else {
-    auto meta =
-        RadixSortSpillSectionMeta::create(keyLayout, payloadLayout.get());
-    try {
-      merger_->replaceMemory(
-          RadixSortSpillRun{std::move(files)},
-          std::move(meta),
-          pool_,
-          spillConfig_->spillUringEnabled,
-          [this]() noexcept {
-            mergeKeyRows_.reset();
-            mergePayloadRows_.reset();
-            output_.reset();
-            run_->clear();
-          });
-    } catch (...) {
-      merger_.reset();
-      throw;
-    }
-    cleanupUncommittedFiles.dismiss();
+  uint64_t totalTimeUs = 0;
+  SpillWriteResult write;
+  {
+    MicrosecondTimer timer(&totalTimeUs);
+    write = spillBackend_->writeRun(*run_, begin, /*outputStage=*/true);
   }
-  pendingSpillReaderBytes_ = pendingSpillReaderBytes;
+  const auto spilledRows = end - begin;
+  if (merger_ != nullptr) {
+    merger_->detachMemoryStream();
+  }
+  mergeKeyRows_.reset();
+  mergePayloadRows_.reset();
+  output_.reset();
+  run_->clear();
+  pendingSpillReaderBytes_ = write.readerReservationBytes;
 
   bool firstSpilledPartition;
   {
     auto locked = stats_.wlock();
     firstSpilledPartition = locked->spilledPartitions == 0;
     ++locked->spillRuns;
-    locked->spilledInputBytes += spilledInputBytes;
+    locked->spilledInputBytes += write.inputBytes;
     locked->spilledRows += spilledRows;
     BOLT_CHECK_LE(locked->spilledRows, inputRows_);
     locked->spilledPartitions = 1;
-    locked->spillSerializationTimeUs += serializationTimeUs;
+    locked->spillSerializationTimeUs += write.serializationTimeUs;
     locked->spillTotalTimeUs += totalTimeUs;
   }
-  common::updateGlobalSpillAppendStats(spilledRows, serializationTimeUs);
-  common::updateGlobalSpillMemoryBytes(spilledInputBytes);
+  common::updateGlobalSpillAppendStats(spilledRows, write.serializationTimeUs);
+  common::updateGlobalSpillMemoryBytes(write.inputBytes);
   if (firstSpilledPartition) {
     common::incrementGlobalSpilledPartitionStats();
   }
@@ -915,41 +892,29 @@ void RadixSortBuffer::spillMemoryRun() {
 }
 
 void RadixSortBuffer::finishPendingOutputSpill() {
-  BOLT_DCHECK_NE(pendingSpillReaderBytes_, 0);
+  BOLT_DCHECK(pendingSpillReaderBytes_.has_value());
   try {
-    if (!spilledRuns_.empty()) {
-      BOLT_CHECK_NULL(merger_);
+    if (merger_ == nullptr) {
       prepareMerge();
     } else {
-      BOLT_CHECK_NOT_NULL(merger_);
-      merger_->finishMemoryReplacement();
+      auto streams =
+          spillBackend_->openStreams(RadixSortSpillSectionMeta::create(
+              run_->keyLayout(), run_->payloadLayout().get()));
+      BOLT_CHECK_EQ(streams.size(), 1);
+      merger_->finishMemoryReplacement(std::move(streams.front()));
     }
-    pendingSpillReaderBytes_ = 0;
+    pendingSpillReaderBytes_.reset();
   } catch (...) {
-    pendingSpillReaderBytes_ = 0;
+    pendingSpillReaderBytes_.reset();
     merger_.reset();
     throw;
   }
 }
 
 void RadixSortBuffer::prepareMerge() {
-  auto readBufferCache = std::make_unique<RadixSortSpillReadBufferCache>();
-  std::vector<std::unique_ptr<RadixSortMergeStream>> streams;
+  auto streams = spillBackend_->openStreams(RadixSortSpillSectionMeta::create(
+      run_->keyLayout(), run_->payloadLayout().get()));
   std::optional<size_t> memoryIndex;
-  streams.reserve(spilledRuns_.size() + (run_->size() == 0 ? 0 : 1));
-  auto meta = RadixSortSpillSectionMeta::create(
-      run_->keyLayout(), run_->payloadLayout().get());
-  for (auto& spillRun : spilledRuns_) {
-    if (spillRun.files.empty()) {
-      continue;
-    }
-    streams.push_back(makeRadixSortSpillMergeStream(
-        std::move(spillRun),
-        meta,
-        pool_,
-        spillConfig_->spillUringEnabled,
-        readBufferCache.get()));
-  }
   if (run_->size() > 0) {
     memoryIndex = streams.size();
     streams.push_back(makeRadixSortMemoryRunMergeStream(*run_->storage()));
@@ -965,15 +930,7 @@ void RadixSortBuffer::prepareMerge() {
     mergeKeyCodec->prepareSpecialComparators();
   }
   merger_ = std::make_unique<RadixSortMerger>(
-      run_->keyLayout(),
-      std::move(streams),
-      memoryIndex,
-      std::move(readBufferCache),
-      mergeKeyCodec);
-  // The merger streams own the spill files after successful construction.
-  // Clear buffer-level metadata to avoid duplicate cleanup and filesystem
-  // probes after each stream removes its file at EOF.
-  spilledRuns_.clear();
+      run_->keyLayout(), std::move(streams), memoryIndex, mergeKeyCodec);
 }
 
 } // namespace bytedance::bolt::exec::radixsort

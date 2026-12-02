@@ -90,6 +90,46 @@ class RadixSortBuffer : public SortBufferBase {
  private:
   friend class test::RadixSortBufferTestHelper;
 
+  struct SpillWriteResult {
+    uint64_t inputBytes;
+    uint64_t serializationTimeUs;
+    uint64_t readerReservationBytes;
+  };
+
+  // Owns each spill file until its merge stream takes over.
+  class FileSpillCore {
+   public:
+    FileSpillCore(
+        const common::SpillConfig& config,
+        memory::MemoryPool* pool,
+        folly::Synchronized<common::SpillStats>& stats)
+        : config_(config), pool_(pool), stats_(stats) {}
+
+    ~FileSpillCore();
+
+    FileSpillCore(const FileSpillCore&) = delete;
+    FileSpillCore& operator=(const FileSpillCore&) = delete;
+
+    size_t numRuns() const {
+      return runs_.size();
+    }
+
+    uint64_t mergeReservationBytes() const;
+
+    SpillWriteResult
+    writeRun(const RadixSortRun& run, uint64_t beginRow, bool outputStage);
+
+    std::vector<std::unique_ptr<RadixSortMergeStream>> openStreams(
+        const RadixSortSpillSectionMeta& meta);
+
+   private:
+    const common::SpillConfig& config_;
+    memory::MemoryPool* const pool_;
+    folly::Synchronized<common::SpillStats>& stats_;
+    std::vector<RadixSortSpillRun> runs_;
+    RadixSortSpillReadBufferCache readBufferCache_;
+  };
+
   struct OutputAdmissionEstimate {
     uint64_t outputGrowth{0};
     uint64_t scratchGrowth{0};
@@ -139,8 +179,9 @@ class RadixSortBuffer : public SortBufferBase {
   uint64_t spillMemoryThreshold_{0};
   OperatorCtx* operatorCtx_{nullptr};
   std::unique_ptr<RadixSortRun> run_;
-  std::vector<RadixSortSpillRun> spilledRuns_;
   folly::Synchronized<common::SpillStats> stats_;
+  // File readers borrow the backend's cache. Destroy the merger first.
+  std::optional<FileSpillCore> spillBackend_;
   std::unique_ptr<RadixSortMerger> merger_;
   BufferPtr mergeKeyRows_;
   BufferPtr mergePayloadRows_;
@@ -152,7 +193,8 @@ class RadixSortBuffer : public SortBufferBase {
   uint64_t storedRows_{0};
   uint64_t storedBytes_{0};
   bool variableKeysFitRadixPrefix_{true};
-  uint64_t pendingSpillReaderBytes_{0};
+  // Engaged until the spilled output suffix is opened after memory admission.
+  std::optional<uint64_t> pendingSpillReaderBytes_;
   std::vector<uint8_t> spilledSpecialValueFlags_;
   uint64_t appendTimeUs_{0};
   uint64_t sortTimeUs_{0};
