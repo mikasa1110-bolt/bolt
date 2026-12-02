@@ -1870,16 +1870,24 @@ RadixSortBmSpillResult RadixSortBmSpillWriter::writeRun(
       memory::bm::MemoryTag::kSort, bmAllocationPool_);
   const auto fixedBytesPerRow = meta.fixedWireBytesPerRow();
 
-  RadixSortSpillBlockPacker packer(
-      packPool_, meta, /*headerBytes=*/0, targetBodyBytes_);
-  packer.packRun(
-      storage,
-      beginRow,
-      [&](char* body, const RadixSortSpillSectionBatchSize& size) {
-        session.WriteBlock(
-            std::span<const char>(body, size.totalBytes(fixedBytesPerRow)));
-        result.run.blocks.push_back(RadixSortBmSpillBlock{nullptr, size});
-      });
+  uint64_t packAndWriteTimeUs = 0;
+  uint64_t writeBlockTimeUs = 0;
+  {
+    MicrosecondTimer packTimer(&packAndWriteTimeUs);
+    RadixSortSpillBlockPacker packer(
+        packPool_, meta, /*headerBytes=*/0, targetBodyBytes_);
+    packer.packRun(
+        storage,
+        beginRow,
+        [&](char* body, const RadixSortSpillSectionBatchSize& size) {
+          {
+            MicrosecondTimer writeTimer(&writeBlockTimeUs);
+            session.WriteBlock(
+                std::span<const char>(body, size.totalBytes(fixedBytesPerRow)));
+          }
+          result.run.blocks.push_back(RadixSortBmSpillBlock{nullptr, size});
+        });
+  }
 
   auto handles = session.Finish();
   BOLT_CHECK_EQ(handles.size(), result.run.blocks.size());
@@ -1892,6 +1900,9 @@ RadixSortBmSpillResult RadixSortBmSpillWriter::writeRun(
   }
 
   result.stats = session.stats();
+  result.serializationTimeUs = packAndWriteTimeUs > writeBlockTimeUs
+      ? packAndWriteTimeUs - writeBlockTimeUs
+      : 0;
   return result;
 }
 

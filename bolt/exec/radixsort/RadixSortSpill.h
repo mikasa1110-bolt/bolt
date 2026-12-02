@@ -74,6 +74,7 @@ struct RadixSortBmSpillRun {
 struct RadixSortBmSpillResult {
   RadixSortBmSpillRun run;
   memory::bm::SpillWriteSessionStats stats;
+  uint64_t serializationTimeUs{0};
 };
 
 class RadixSortSpillWriter {

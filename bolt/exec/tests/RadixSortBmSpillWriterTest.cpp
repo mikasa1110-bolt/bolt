@@ -184,6 +184,7 @@ TEST_F(RadixSortBmSpillWriterTest, ConstructorAndEmptyRunValidation) {
   EXPECT_TRUE(emptyRes.run.blocks.empty());
   EXPECT_EQ(emptyRes.stats.writeCount, 0u);
   EXPECT_EQ(emptyRes.stats.logicalBytes, 0u);
+  EXPECT_EQ(emptyRes.serializationTimeUs, 0u);
 
   auto nonEmptyRun =
       buildRun({"k"}, {makeFlat<int64_t>(BIGINT(), {10, 20, 30})});
@@ -191,6 +192,7 @@ TEST_F(RadixSortBmSpillWriterTest, ConstructorAndEmptyRunValidation) {
   auto tailRes = writer.writeRun(*nonEmptyRun->storage(), nullptr, 3);
   EXPECT_TRUE(tailRes.run.blocks.empty());
   EXPECT_EQ(tailRes.stats.writeCount, 0u);
+  EXPECT_EQ(tailRes.serializationTimeUs, 0u);
 }
 
 TEST_F(RadixSortBmSpillWriterTest, WriterIsReusable) {
@@ -255,9 +257,8 @@ TEST_F(
       } else if (r % 3 == 0) {
         varPayloads.push_back(fmt::format("in_{}", r));
       } else {
-        varPayloads.push_back(
-            fmt::format(
-                "non_inline_{:04d}_{}", r, std::string(48, 'A' + r % 26)));
+        varPayloads.push_back(fmt::format(
+            "non_inline_{:04d}_{}", r, std::string(48, 'A' + r % 26)));
       }
     }
 
@@ -333,6 +334,7 @@ TEST_F(
       auto spilled = defaultWriter.writeRun(
           *incompRun->storage(), incompRun->payloadLayout().get());
       ASSERT_EQ(spilled.run.blocks.size(), 3u);
+      EXPECT_GT(spilled.serializationTimeUs, 0u);
       if (kind == memory::bm::compress::CompressionKind::kNone) {
         for (const auto& b : spilled.run.blocks) {
           EXPECT_LE(b.handle->size(), kDefaultRadixSortBmSpillBlockSize - 32);
