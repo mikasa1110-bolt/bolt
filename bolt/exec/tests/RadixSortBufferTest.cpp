@@ -37,10 +37,12 @@
 #include "bolt/common/file/FileSystems.h"
 #include "bolt/common/memory/MemoryArbitrator.h"
 #include "bolt/common/memory/MemoryPool.h"
+#include "bolt/common/memory/bm/io/IoBuffer.h"
 #include "bolt/common/testutil/TestValue.h"
 #include "bolt/exec/SortBuffer.h"
 #include "bolt/exec/Spill.h"
 #include "bolt/exec/radixsort/RadixSortBuffer.h"
+#include "bolt/exec/tests/RadixSortBmSpillTestBase.h"
 #include "bolt/exec/tests/utils/QueryAssertions.h"
 #include "bolt/exec/tests/utils/RadixSortComparatorOracle.h"
 #include "bolt/exec/tests/utils/TempDirectoryPath.h"
@@ -85,6 +87,10 @@ class RadixSortBufferTestHelper {
 
   static const RadixSortKeyLayout& keyLayout(const RadixSortBuffer& buffer) {
     return buffer.run_->keyLayout();
+  }
+
+  static memory::MemoryPool* bmReadPool(RadixSortBuffer& buffer) {
+    return buffer.bmSpillCore()->readPool();
   }
 };
 
@@ -393,6 +399,19 @@ class RadixSortBufferTest : public testing::Test {
 
   memory::MemoryPool* pool() const {
     return pool_.get();
+  }
+
+  std::shared_ptr<memory::bm::BufferManager> makeBufferManager(
+      memory::MemoryPool& root,
+      const std::string& directory) {
+    memory::bm::BufferManagerConfig config;
+    config.poolName = "radix-bm-spill";
+    config.spillStoreConfig.fileAllocatorConfig = {
+        .directory = directory,
+        .bucket_sizes = {1 << 20},
+        .file_size_limit_bytes = 32 << 20,
+        .max_open_files_per_bucket = 1};
+    return memory::bm::BufferManager::Create(root, std::move(config));
   }
 
   common::SpillConfig spillConfig(
@@ -4022,6 +4041,187 @@ TEST_F(
   }
 
   EXPECT_TRUE(std::filesystem::is_empty(spillDirectory->path));
+}
+
+TEST_F(RadixSortBufferTest, bmSpillResumesOutputAndAccountsForEachBlock) {
+  runWithUring([&] {
+    auto bmRoot = memory::memoryManager()->addRootPool(
+        "radix-bm-spill-root",
+        memory::kMaxMemory,
+        memory::MemoryReclaimer::create());
+    // Each payload fills more than half a block before compression.
+    auto input = makeKeyPayloadIdRows(
+        {5, 1, 3, 6, 2, 4},
+        generate<std::optional<std::string>>(6, [](vector_size_t row) {
+          return std::string(600 * 1024, 'a' + row);
+        }));
+    for (const bool spillDuringInput : {false, true}) {
+      SCOPED_TRACE(spillDuringInput);
+      auto directory = exec::test::TempDirectoryPath::create();
+      auto bm = makeBufferManager(*bmRoot, directory->path);
+      auto config = spillConfig(directory->path, "none", [](uint64_t) {
+        ADD_FAILURE() << "BM spill invoked the file spill limit callback";
+      });
+      RadixSortBuffer buffer(
+          std::static_pointer_cast<const RowType>(input->type()),
+          {0},
+          {SortComparatorOracle::makeSortFlags(true, true)},
+          pool(),
+          &config,
+          /*spillMemoryThreshold=*/0,
+          /*operatorCtx=*/nullptr,
+          &nonReclaimableSection_,
+          bm);
+      EXPECT_EQ(RadixSortBufferTestHelper::bmReadPool(buffer), nullptr);
+      const auto before = common::globalSpillStats();
+      addInputRuns(buffer, input, {{3, spillDuringInput}, {3, false}});
+      buffer.noMoreInput();
+      auto prefix = buffer.getOutput(2);
+      ASSERT_NE(prefix, nullptr);
+      ASSERT_EQ(prefix->size(), 2);
+      auto* readPool = RadixSortBufferTestHelper::bmReadPool(buffer);
+      EXPECT_EQ(readPool != nullptr, spillDuringInput);
+      buffer.spill();
+      ASSERT_NE(RadixSortBufferTestHelper::bmReadPool(buffer), nullptr);
+      if (spillDuringInput) {
+        ASSERT_EQ(RadixSortBufferTestHelper::bmReadPool(buffer), readPool);
+        // The active disk stream leaves room for the replacement's first block.
+        ASSERT_GE(
+            readPool->availableReservation(),
+            kDefaultRadixSortBmSpillBlockSize);
+        const auto reservedBefore = readPool->reservedBytes();
+        RadixSortBufferTestHelper::ensureOutputFits(buffer, 2);
+        EXPECT_EQ(readPool->reservedBytes(), reservedBefore);
+      }
+
+      const auto stats = buffer.spilledStats();
+      ASSERT_TRUE(stats);
+      EXPECT_EQ(stats->spillRuns, spillDuringInput ? 2 : 1);
+      // With an input spill, key 1 was already on disk and only key 2
+      // was consumed from the resident run. Otherwise both were resident.
+      EXPECT_EQ(stats->spilledRows, spillDuringInput ? 5 : 4);
+      const auto bmStats = bm->stats();
+      EXPECT_EQ(bmStats.spillWriteCount, stats->spilledRows);
+      EXPECT_EQ(stats->spillWrites, bmStats.spillWriteCount);
+      EXPECT_EQ(stats->spilledBytes, bmStats.spillPhysicalWriteBytes);
+      EXPECT_EQ(stats->spilledInputBytes, bmStats.spillWriteBytes);
+      EXPECT_EQ(stats->spillFlushTimeUs, bmStats.spillCompressionTimeUs);
+      EXPECT_EQ(stats->spillWriteTimeUs, bmStats.spillWriteFutureWaitTimeUs);
+      EXPECT_EQ(stats->spilledFiles, 0);
+      const auto global = common::globalSpillStats() - before;
+      EXPECT_EQ(
+          spillFileWriteAccounting(global), spillFileWriteAccounting(*stats));
+
+      collectAndVerify(buffer, input, 2, 2, 0, 0, prefix);
+      EXPECT_EQ(bm->stats().liveBlocks, 0);
+    }
+  });
+}
+
+TEST_F(RadixSortBufferTest, bmMergeAccountsForLaterWideBlockWithResidentRun) {
+  runWithUring([&] {
+    constexpr uint64_t kMiB = 1 << 20;
+    constexpr vector_size_t kRows = 24;
+    auto input = makeKeyPayloadIdRows(
+        generate<std::optional<int64_t>>(
+            kRows, [](vector_size_t row) { return row; }),
+        generate<std::optional<std::string>>(kRows, [](vector_size_t row) {
+          return std::string(row == 1 ? 13 * kMiB : 600 * 1024, 'a' + row);
+        }));
+    for (uint64_t headroom : {8 * kMiB, 16 * kMiB}) {
+      SCOPED_TRACE(headroom);
+      auto root = memory::memoryManager()->addRootPool(
+          "radix-cold-merge", 64 * kMiB, memory::MemoryReclaimer::create());
+      auto sort = root->addLeafChild("sort");
+      auto other = root->addLeafChild("other");
+      auto directory = exec::test::TempDirectoryPath::create();
+      auto bm = makeBufferManager(*root, directory->path);
+      auto config = spillConfig(directory->path);
+      RadixSortBuffer buffer(
+          asRowType(input->type()),
+          {0},
+          {SortComparatorOracle::makeSortFlags(true, true)},
+          sort.get(),
+          &config,
+          0,
+          nullptr,
+          &nonReclaimableSection_,
+          bm);
+      addInputRuns(buffer, input, {{3, true}, {1, true}, {20, false}});
+      sort->release();
+      {
+        ASSERT_GT(root->freeBytes(), headroom);
+        // Leave room for both first blocks in either case. Only the second
+        // budget also fits the 13 MiB middle block of the first disk run.
+        const auto quantum = 4 * kMiB;
+        const auto ballast = (root->freeBytes() - headroom) / quantum * quantum;
+        auto pressure =
+            memory::bm::IoBuffer::allocateFromPool(other.get(), ballast);
+        ASSERT_GE(root->freeBytes(), headroom);
+        ASSERT_LT(root->freeBytes(), headroom + quantum);
+        buffer.noMoreInput();
+      }
+      ASSERT_EQ(
+          buffer.spilledStats()->spilledRows, headroom == 8 * kMiB ? kRows : 4);
+      auto* readPool = RadixSortBufferTestHelper::bmReadPool(buffer);
+      ASSERT_NE(readPool, bm->defaultAllocationPool().get());
+      if (headroom == 16 * kMiB) {
+        EXPECT_GE(readPool->reservedBytes(), 13 * kMiB);
+      } else {
+        // After spilling the resident run, only the three first blocks count.
+        EXPECT_LT(readPool->reservedBytes(), 13 * kMiB);
+      }
+      EXPECT_GT(readPool->releasableReservation(), 0);
+      for (vector_size_t row = 0; row < kRows; ++row) {
+        auto output = buffer.getOutput(1);
+        ASSERT_NE(output, nullptr);
+        EXPECT_EQ(idAt(*output, 0, 0), row);
+      }
+      EXPECT_EQ(readPool->releasableReservation(), 0);
+    }
+  });
+}
+
+TEST_F(RadixSortBufferTest, bmDiskOnlyMergeReservesFirstBlockUntilCleanup) {
+  runWithUring([&] {
+    constexpr uint64_t kMiB = 1 << 20;
+    auto input = makeKeyPayloadIdRows(
+        {1, 2}, {std::string(128, 'a'), std::string(13 * kMiB, 'b')});
+    auto root = memory::memoryManager()->addRootPool(
+        "disk-only", 64 * kMiB, memory::MemoryReclaimer::create());
+    auto sort = root->addLeafChild("sort");
+    auto directory = exec::test::TempDirectoryPath::create();
+    auto bm = makeBufferManager(*root, directory->path);
+    auto config = spillConfig(directory->path);
+    for (const bool reclaim : {false, true}) {
+      SCOPED_TRACE(reclaim);
+      std::shared_ptr<memory::MemoryPool> readPool;
+      {
+        RadixSortBuffer buffer(
+            asRowType(input->type()),
+            {0},
+            {SortComparatorOracle::makeSortFlags(true, true)},
+            sort.get(),
+            &config,
+            0,
+            nullptr,
+            &nonReclaimableSection_,
+            bm);
+        addInputRuns(buffer, input, {{2, true}});
+        buffer.noMoreInput();
+        readPool =
+            RadixSortBufferTestHelper::bmReadPool(buffer)->shared_from_this();
+        EXPECT_GT(readPool->releasableReservation(), 0);
+        EXPECT_LT(readPool->reservedBytes(), 13 * kMiB);
+        if (reclaim) {
+          buffer.spill(); // The resident run is empty.
+          EXPECT_EQ(readPool->releasableReservation(), 0);
+        }
+      }
+      EXPECT_EQ(readPool->reservedBytes(), 0);
+      EXPECT_EQ(bm->stats().liveBlocks, 0);
+    }
+  });
 }
 
 TEST_F(

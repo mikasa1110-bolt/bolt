@@ -50,6 +50,7 @@
 #include "bolt/exec/PlanNodeStats.h"
 #include "bolt/exec/Spill.h"
 #include "bolt/exec/Spiller.h"
+#include "bolt/exec/tests/RadixSortBmSpillTestBase.h"
 #include "bolt/exec/tests/utils/ArbitratorTestUtil.h"
 #include "bolt/exec/tests/utils/AssertQueryBuilder.h"
 #include "bolt/exec/tests/utils/OperatorTestBase.h"
@@ -1601,6 +1602,154 @@ TEST_P(OrderByTest, spill) {
     }
     OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
   }
+}
+
+TEST_P(OrderByTest, radixSortBmSpill) {
+  if (GetParam().useGPU) {
+    GTEST_SKIP() << "Requires CPU radix sort";
+  }
+
+  radixsort::test::runWithUring([&] {
+    core::PlanNodeId orderId;
+    const auto plan =
+        PlanBuilder()
+            .values(
+                {makeRowVector({makeFlatVector<int64_t>({6, 4, 2})}),
+                 makeRowVector({makeFlatVector<int64_t>({5, 3, 1})})})
+            .orderBy({"c0"}, false)
+            .capturePlanNodeId(orderId)
+            .planNode();
+
+    for (bool useBm : {false, true}) {
+      SCOPED_TRACE(useBm);
+      auto directory = TempDirectoryPath::create();
+      CursorParameters params;
+      params.planNode = plan;
+      params.spillDirectory = directory->path;
+      params.serialExecution = true;
+      params.queryConfigs = {
+          {QueryConfig::kBufferManagerEnabled, "true"},
+          {QueryConfig::kOrderByRadixSortEnabled, "true"},
+          {QueryConfig::kSpillEnabled, "true"},
+          {QueryConfig::kOrderBySpillMemoryThreshold, "1"},
+          {QueryConfig::kMaxOutputBatchRows, "1"}};
+      if (useBm) {
+        params.queryConfigs.emplace(
+            QueryConfig::kOrderByRadixSortBmSpillEnabled, "true");
+      }
+      auto cursor = TaskCursor::create(params);
+      auto task = cursor->task();
+      // The threshold spills the first input batch. Reclaim the second
+      // batch's remaining rows after the serial driver returns its first row.
+      ASSERT_TRUE(cursor->moveNext());
+      std::vector<int64_t> rows;
+      const auto takeRow = [&] {
+        const auto& output = cursor->current();
+        ASSERT_EQ(output->size(), 1);
+        rows.push_back(output->childAt(0)->asFlatVector<int64_t>()->valueAt(0));
+      };
+      takeRow();
+      Operator* orderBy = nullptr;
+      task->testingVisitDrivers(
+          [&](Driver* driver) { orderBy = driver->findOperator(orderId); });
+      ASSERT_NE(orderBy, nullptr);
+      ASSERT_TRUE(orderBy->canReclaim());
+      orderBy->reclaim(0, reclaimerStats_);
+      while (cursor->moveNext()) {
+        takeRow();
+      }
+      EXPECT_EQ(rows, (std::vector<int64_t>{1, 2, 3, 4, 5, 6}));
+      const auto planStats = toPlanStats(task->taskStats());
+      const auto& stats = planStats.at(orderId);
+      EXPECT_EQ(stats.spilledRows, 5);
+      const auto bmStats = task->bufferManager()->stats();
+      if (useBm) {
+        EXPECT_EQ(bmStats.spillWriteCount, 2);
+        EXPECT_EQ(bmStats.spillReadCount, 2);
+        EXPECT_EQ(stats.spilledBytes, bmStats.spillPhysicalWriteBytes);
+        EXPECT_EQ(stats.spilledFiles, 0);
+      } else {
+        EXPECT_EQ(bmStats.spillWriteCount, 0);
+        EXPECT_GT(stats.spilledFiles, 0);
+      }
+      cursor.reset();
+      OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
+    }
+  });
+}
+
+TEST_P(OrderByTest, radixSortBmSpillLimit) {
+  if (GetParam().useGPU) {
+    GTEST_SKIP() << "Requires CPU radix sort";
+  }
+
+  radixsort::test::runWithUring([&] {
+    // Each 600 KiB payload needs its own 1 MiB spill block.
+    const auto spilled = makeRowVector(
+        {makeFlatVector<int64_t>({4, 3, 2, 1}),
+         makeFlatVector<std::string>(4, [](vector_size_t row) {
+           return std::string(600 << 10, 'a' + row);
+         })});
+    const auto resident = makeRowVector(
+        {makeFlatVector<int64_t>({0}), makeFlatVector<std::string>({"zero"})});
+    auto directory = TempDirectoryPath::create();
+    CursorParameters params;
+    params.planNode = PlanBuilder()
+                          .values({spilled, resident})
+                          .orderBy({"c0"}, false)
+                          .limit(0, 2, false)
+                          .planNode();
+    params.spillDirectory = directory->path;
+    params.serialExecution = true;
+    params.queryConfigs = {
+        {QueryConfig::kBufferManagerEnabled, "true"},
+        {QueryConfig::kOrderByRadixSortEnabled, "true"},
+        {QueryConfig::kOrderByRadixSortBmSpillEnabled, "true"},
+        {QueryConfig::kSpillEnabled, "true"},
+        {QueryConfig::kOrderBySpillMemoryThreshold, "1"},
+        {QueryConfig::kMaxOutputBatchRows, "1"}};
+    auto cursor = TaskCursor::create(params);
+    auto task = cursor->task();
+
+    ASSERT_TRUE(cursor->moveNext());
+    ASSERT_EQ(cursor->current()->size(), 1);
+    EXPECT_TRUE(resident->equalValueAt(cursor->current().get(), 0, 0));
+    ASSERT_TRUE(cursor->moveNext());
+    ASSERT_EQ(cursor->current()->size(), 1);
+    EXPECT_TRUE(spilled->equalValueAt(cursor->current().get(), 3, 0));
+
+    // LIMIT has returned keys 0 and 1 while OrderBy still has a prefetch.
+    const auto beforeClose = task->bufferManager()->stats();
+    EXPECT_EQ(beforeClose.spillWriteCount, spilled->size());
+    EXPECT_GT(beforeClose.prefetchingBytes, 0);
+    ASSERT_FALSE(cursor->moveNext());
+    const auto afterClose = task->bufferManager()->stats();
+    EXPECT_LT(afterClose.spillReadCount, beforeClose.spillWriteCount);
+    EXPECT_EQ(afterClose.liveBlocks, 0);
+    EXPECT_EQ(afterClose.prefetchingBytes, 0);
+    cursor.reset();
+    OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
+  });
+}
+
+TEST_P(OrderByTest, radixSortBmSpillRequiresBufferManager) {
+  if (GetParam().useGPU) {
+    GTEST_SKIP() << "Requires CPU radix sort";
+  }
+  const auto plan =
+      PlanBuilder()
+          .values({makeRowVector({makeFlatVector<int64_t>({2, 1})})})
+          .orderBy({"c0"}, false)
+          .planNode();
+  auto directory = TempDirectoryPath::create();
+  BOLT_ASSERT_THROW(
+      AssertQueryBuilder(plan)
+          .spillDirectory(directory->path)
+          .config(QueryConfig::kSpillEnabled, true)
+          .config(QueryConfig::kOrderByRadixSortEnabled, true)
+          .config(QueryConfig::kOrderByRadixSortBmSpillEnabled, true)
+          .copyResults(pool()),
+      "order_by_radix_sort_bm_spill_enabled requires buffer_manager_enabled");
 }
 
 TEST_P(OrderByTest, spillWithArrowSerde) {

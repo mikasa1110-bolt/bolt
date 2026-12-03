@@ -30,6 +30,8 @@
 #include <vector>
 
 #include "bolt/common/file/FileSystems.h"
+#include "bolt/common/memory/MemoryArbitrator.h"
+#include "bolt/common/memory/bm/BufferManager.h"
 #include "bolt/exec/SortBuffer.h"
 #include "bolt/exec/benchmarks/RadixSortBenchmarkData.h"
 #include "bolt/exec/radixsort/RadixSortBuffer.h"
@@ -42,6 +44,11 @@ DEFINE_string(
     spill_compression_kind,
     "none",
     "Compression kind for radix sort spill benchmark: none, lz4, or zstd.");
+
+DEFINE_bool(
+    bolt_benchmark_radix_bm_spill,
+    false,
+    "Use the BufferManager spill backend for radix sort.");
 
 DEFINE_uint64(
     bolt_benchmark_spill_max_file_size,
@@ -273,10 +280,15 @@ uint64_t pointerFreeProtocolFingerprint(uint32_t effectiveSpillRuns) {
   uint64_t fingerprint = 0xa4093822299f31d0ULL;
   fingerprint = checksumMix(fingerprint, kOutputBatchSize);
   fingerprint = checksumMix(fingerprint, effectiveSpillRuns);
-  fingerprint =
-      checksumMix(fingerprint, FLAGS_bolt_benchmark_spill_write_buffer_size);
-  fingerprint =
-      checksumMix(fingerprint, FLAGS_bolt_benchmark_spill_max_file_size);
+  if (FLAGS_bolt_benchmark_radix_bm_spill) {
+    fingerprint = fingerprintString(fingerprint, "bm");
+    fingerprint = checksumMix(fingerprint, kDefaultRadixSortBmSpillBlockSize);
+  } else {
+    fingerprint =
+        checksumMix(fingerprint, FLAGS_bolt_benchmark_spill_write_buffer_size);
+    fingerprint =
+        checksumMix(fingerprint, FLAGS_bolt_benchmark_spill_max_file_size);
+  }
   fingerprint = fingerprintString(fingerprint, "zstd");
   fingerprint = fingerprintString(fingerprint, "disabled");
   return fingerprint;
@@ -485,13 +497,67 @@ uint32_t spillInputSplit(uint32_t scenario, uint32_t inputBatches) {
       : inputBatches / 2;
 }
 
-std::shared_ptr<memory::MemoryPool> makePool(
-    Implementation implementation,
-    uint32_t scenario) {
-  return memory::memoryManager()->addLeafPool(fmt::format(
-      "{}-spill-benchmark-{}",
-      implementation == Implementation::kLegacy ? "legacy" : "radix",
-      scenario));
+struct BenchmarkRadixBuffer {
+  std::shared_ptr<memory::MemoryPool> pool;
+  RadixSortBuffer buffer;
+};
+
+BenchmarkRadixBuffer makeRadixBuffer(
+    const std::string& name,
+    const ScenarioFixture& fixture,
+    const common::SpillConfig& config) {
+  std::shared_ptr<memory::MemoryPool> pool;
+  std::shared_ptr<memory::bm::BufferManager> bm;
+  if (FLAGS_bolt_benchmark_radix_bm_spill) {
+    auto root = memory::memoryManager()->addRootPool(
+        name, memory::kMaxMemory, memory::MemoryReclaimer::create());
+    pool = root->addLeafChild("sort");
+    memory::bm::BufferManagerConfig bmConfig;
+    bmConfig.poolName = "bm";
+    // Match the task BM's default file placement.
+    bmConfig.spillStoreConfig.fileAllocatorConfig = {
+        .directory = config.getSpillDirPathCb(),
+        .bucket_sizes =
+            {32 << 10,
+             64 << 10,
+             128 << 10,
+             256 << 10,
+             512 << 10,
+             1 << 20,
+             2 << 20,
+             4 << 20},
+        .file_size_limit_bytes = 2LL << 30,
+        .max_open_files_per_bucket = 64};
+    using memory::bm::compress::CompressionKind;
+    auto& kind = bmConfig.spillStoreConfig.compressionConfig.kind;
+    switch (config.compressionKind) {
+      case common::CompressionKind_NONE:
+        kind = CompressionKind::kNone;
+        break;
+      case common::CompressionKind_LZ4:
+        kind = CompressionKind::kLz4Block;
+        break;
+      case common::CompressionKind_ZSTD:
+        kind = CompressionKind::kZstdFrame;
+        break;
+      default:
+        BOLT_FAIL("Unsupported BM benchmark codec: {}", config.compressionKind);
+    }
+    bm = memory::bm::BufferManager::Create(*root, std::move(bmConfig));
+  } else {
+    pool = memory::memoryManager()->addLeafPool(name);
+  }
+  return {
+      pool,
+      {fixture.rowType,
+       fixture.keyChannels,
+       fixture.keyFlags,
+       pool.get(),
+       &config,
+       /*spillMemoryThreshold=*/0,
+       /*operatorCtx=*/nullptr,
+       /*nonReclaimableSection=*/nullptr,
+       std::move(bm)}};
 }
 
 common::SpillConfig spillConfig(
@@ -792,14 +858,10 @@ PointerFreeValidationResult runPointerFreeValidation(uint32_t scenario) {
       "pointer-free-production-zstd-spill-validation",
       "zstd",
       "disabled");
-  auto pool = memory::memoryManager()->addLeafPool(
-      fmt::format("pointer-free-production-zstd-validation-{}", scenario));
-  RadixSortBuffer buffer(
-      fixture.data.rowType,
-      fixture.data.keyChannels,
-      fixture.data.keyFlags,
-      pool.get(),
-      &config);
+  auto [pool, buffer] = makeRadixBuffer(
+      fmt::format("pointer-free-production-zstd-validation-{}", scenario),
+      fixture.data,
+      config);
 
   const auto inputStage =
       addAndSpillInputStage(buffer, fixture.data.inputs, split, runs);
@@ -918,14 +980,10 @@ void pointerFreeProductionZstd(unsigned iterations, uint32_t scenario) {
         "pointer-free-production-zstd-spill-benchmark",
         "zstd",
         "disabled");
-    auto pool = memory::memoryManager()->addLeafPool(
-        fmt::format("pointer-free-production-zstd-spill-{}", scenario));
-    RadixSortBuffer buffer(
-        fixture.data.rowType,
-        fixture.data.keyChannels,
-        fixture.data.keyFlags,
-        pool.get(),
-        &config);
+    auto [pool, buffer] = makeRadixBuffer(
+        fmt::format("pointer-free-production-zstd-spill-{}", scenario),
+        fixture.data,
+        config);
 
     suspender.dismiss();
     const auto e2eBegin = std::chrono::steady_clock::now();
@@ -995,7 +1053,8 @@ void legacySpillE2E(unsigned iterations, uint32_t scenario) {
         FLAGS_spill_compression_kind,
         legacyRowBasedSpillMode());
     config.setJITenableForSpill(true);
-    auto pool = makePool(Implementation::kLegacy, scenario);
+    auto pool = memory::memoryManager()->addLeafPool(
+        fmt::format("legacy-spill-benchmark-{}", scenario));
     tsan_atomic<bool> nonReclaimableSection{false};
     SortBuffer buffer(
         fixture.rowType,
@@ -1049,13 +1108,8 @@ void radixSpillE2E(unsigned iterations, uint32_t scenario) {
         "radix-sort-spill-benchmark",
         FLAGS_spill_compression_kind,
         "disabled");
-    auto pool = makePool(Implementation::kRadix, scenario);
-    RadixSortBuffer buffer(
-        fixture.rowType,
-        fixture.keyChannels,
-        fixture.keyFlags,
-        pool.get(),
-        &config);
+    auto [pool, buffer] = makeRadixBuffer(
+        fmt::format("radix-spill-benchmark-{}", scenario), fixture, config);
 
     suspender.dismiss();
     const auto split = spillInputSplit(scenario, fixture.inputs.size());
@@ -1113,17 +1167,21 @@ void printPointerFreeSummary() {
   std::printf(
       "Parameters: codec=zstd rowMode=disabled rows=%d outputBatch=%d "
       "requestedSpillRuns=%u writeBufferBytes=%llu maxFileSize=%llu "
-      "treatment=%s\n",
+      "treatment=%s radixBackend=%s\n",
       kPointerFreeRows,
       kOutputBatchSize,
       FLAGS_bolt_benchmark_spill_runs,
       static_cast<unsigned long long>(
           FLAGS_bolt_benchmark_spill_write_buffer_size),
       static_cast<unsigned long long>(FLAGS_bolt_benchmark_spill_max_file_size),
-      FLAGS_bolt_benchmark_treatment.c_str());
+      FLAGS_bolt_benchmark_treatment.c_str(),
+      FLAGS_bolt_benchmark_radix_bm_spill ? "bm" : "file");
   std::printf(
       "Implementation metadata: radixBlockBytes=%llu\n",
-      static_cast<unsigned long long>(kRadixSortSpillBufferSize));
+      static_cast<unsigned long long>(
+          FLAGS_bolt_benchmark_radix_bm_spill
+              ? kDefaultRadixSortBmSpillBlockSize
+              : kRadixSortSpillBufferSize));
   if (FLAGS_bm_profile) {
     std::printf(
         "Custom phase/E2E aggregates come from Folly's single --bm_profile "
@@ -1359,10 +1417,11 @@ void printSummary() {
       "\nRadix sort spill benchmark summary (input generation excluded)\n");
   std::printf(
       "Benchmark spill parameters: compressionKind=%s maxFileSize=%llu "
-      "inputStageRuns=%u\n",
+      "inputStageRuns=%u radixBackend=%s\n",
       FLAGS_spill_compression_kind.c_str(),
       static_cast<unsigned long long>(FLAGS_bolt_benchmark_spill_max_file_size),
-      FLAGS_bolt_benchmark_spill_runs);
+      FLAGS_bolt_benchmark_spill_runs,
+      FLAGS_bolt_benchmark_radix_bm_spill ? "bm" : "file");
   std::printf("\nExecuted scenario schema shape\n");
   std::printf(
       "%-48s %10s %6s %8s %12s %12s %10s\n",

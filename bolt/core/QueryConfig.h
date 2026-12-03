@@ -298,6 +298,10 @@ class QueryConfig {
   static constexpr const char* kOrderByRadixSortEnabled =
       "order_by_radix_sort_enabled";
 
+  /// Use the task BufferManager for spillable radix OrderBy operators.
+  static constexpr const char* kOrderByRadixSortBmSpillEnabled =
+      "order_by_radix_sort_bm_spill_enabled";
+
   /// If true, use the legacy SortBuffer when an OrderBy sorting key is REAL or
   /// DOUBLE, or contains either type in an ARRAY, MAP, or ROW.
   static constexpr const char*
@@ -1284,6 +1288,10 @@ class QueryConfig {
 
   bool orderByRadixSortEnabled() const {
     return get<bool>(kOrderByRadixSortEnabled, true);
+  }
+
+  bool orderByRadixSortBmSpillEnabled() const {
+    return get<bool>(kOrderByRadixSortBmSpillEnabled, false);
   }
 
   bool orderByRadixSortFallbackForFloatingPointKeysEnabled() const {

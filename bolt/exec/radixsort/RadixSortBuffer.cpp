@@ -17,6 +17,7 @@
 #include "bolt/exec/radixsort/RadixSortBuffer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <optional>
@@ -25,6 +26,7 @@
 
 #include <folly/ScopeGuard.h>
 
+#include "bolt/common/memory/bm/BufferManager.h"
 #include "bolt/common/time/Timer.h"
 #include "bolt/exec/MemoryReclaimer.h"
 #include "bolt/exec/Operator.h"
@@ -33,6 +35,8 @@
 namespace bytedance::bolt::exec::radixsort {
 
 namespace {
+
+std::atomic<uint64_t> nextBmReadPoolId{0};
 
 bool supportsOrderKey(const Type& type) {
   if (!RadixSortKeyCodec::supportsEncodeDecode(type)) {
@@ -228,6 +232,83 @@ RadixSortBuffer::FileSpillCore::openStreams(
   return streams;
 }
 
+RadixSortBuffer::BmSpillCore::BmSpillCore(
+    std::shared_ptr<memory::bm::BufferManager> bufferManager,
+    folly::Synchronized<common::SpillStats>& stats)
+    : bufferManager_(std::move(bufferManager)), stats_(stats) {}
+
+bool RadixSortBuffer::BmSpillCore::reserveMergeMemory(
+    bool hasMemoryRun,
+    tsan_atomic<bool>* nonReclaimableSection) const {
+  if (runs_.empty()) {
+    return true;
+  }
+  uint64_t targetBytes = 0;
+  const auto alignment = readPool_->alignment();
+  for (const auto& run : runs_) {
+    // A stream pins one decoded block at a time. A later wide block can
+    // still compete with the resident run after the first block is consumed.
+    auto bytes = run.blocks.front().handle->size();
+    if (hasMemoryRun) {
+      for (const auto& block : run.blocks) {
+        bytes = std::max(bytes, block.handle->size());
+      }
+    }
+    targetBytes = checkedByteSum(
+        targetBytes, bits::roundUp(bytes, alignment), "BM merge blocks");
+  }
+  // Disk-only streams can open their first blocks with existing headroom.
+  // With a resident run, maybeReserve sets a minimum for later wide blocks.
+  if (!hasMemoryRun &&
+      static_cast<uint64_t>(readPool_->availableReservation()) >= targetBytes) {
+    return true;
+  }
+  return maybeReserve(readPool_.get(), targetBytes, nonReclaimableSection);
+}
+
+RadixSortBuffer::SpillWriteResult RadixSortBuffer::BmSpillCore::writeRun(
+    const RadixSortRun& run,
+    uint64_t beginRow,
+    bool /*outputStage*/) {
+  const auto& storage = *run.storage();
+  if (!readPool_) {
+    readPool_ = bufferManager_->addOperatorPool(fmt::format(
+        "bm.{}.radix_sort.{}",
+        storage.pool()->name(),
+        nextBmReadPoolId.fetch_add(1, std::memory_order_relaxed)));
+  }
+  RadixSortBmSpillWriter writer(
+      bufferManager_, readPool_, memory::spillMemoryPool());
+  auto result = writer.writeRun(storage, run.payloadLayout().get(), beginRow);
+  BOLT_CHECK(
+      !result.run.blocks.empty(), "Radix sort BM spill run has no blocks");
+  runs_.push_back(std::move(result.run));
+  const auto& stats = result.stats;
+  {
+    auto locked = stats_.wlock();
+    locked->spillWrites += stats.writeCount;
+    locked->spilledBytes += stats.physicalBytes;
+    locked->spillFlushTimeUs += stats.compressionTimeUs;
+    locked->spillWriteTimeUs += stats.writeWaitTimeUs;
+  }
+  common::updateGlobalSpillWriteStatsBatch(
+      stats.writeCount,
+      stats.physicalBytes,
+      stats.compressionTimeUs,
+      stats.writeWaitTimeUs);
+  return {
+      .inputBytes = stats.logicalBytes,
+      .serializationTimeUs = result.serializationTimeUs,
+      .readerReservationBytes = 0};
+}
+
+std::vector<std::unique_ptr<RadixSortMergeStream>>
+RadixSortBuffer::BmSpillCore::openStreams(
+    const RadixSortSpillSectionMeta& meta) {
+  return makeRadixSortBmSpillMergeStreams(
+      std::exchange(runs_, {}), meta, bufferManager_);
+}
+
 RadixSortBuffer::RadixSortBuffer(
     const RowTypePtr& inputType,
     const std::vector<column_index_t>& sortColumnIndices,
@@ -236,7 +317,8 @@ RadixSortBuffer::RadixSortBuffer(
     const common::SpillConfig* spillConfig,
     uint64_t spillMemoryThreshold,
     OperatorCtx* operatorCtx,
-    tsan_atomic<bool>* nonReclaimableSection)
+    tsan_atomic<bool>* nonReclaimableSection,
+    std::shared_ptr<memory::bm::BufferManager> bufferManager)
     : inputType_(inputType),
       pool_(pool),
       nonReclaimableSection_(nonReclaimableSection),
@@ -276,13 +358,20 @@ RadixSortBuffer::RadixSortBuffer(
   keyMayHaveNulls_.resize(keyType_->size(), 0);
   run_ = makeRun();
   if (spillConfig_ != nullptr) {
-    spillBackend_.emplace(*spillConfig_, pool_, stats_);
+    if (bufferManager) {
+      spillBackend_.emplace(
+          std::in_place_type<BmSpillCore>, std::move(bufferManager), stats_);
+    } else {
+      spillBackend_.emplace(
+          std::in_place_type<FileSpillCore>, *spillConfig_, pool_, stats_);
+    }
   }
 }
 
 RadixSortBuffer::~RadixSortBuffer() {
   merger_.reset();
   run_.reset();
+  releaseBmReadReservation();
   spillBackend_.reset();
   pool_->release();
 }
@@ -305,7 +394,7 @@ void RadixSortBuffer::noMoreInput() {
   }
   estimatedOutputRowSize_ = estimateOutputRowSize();
   noMoreInput_ = true;
-  if (spillBackend_ && spillBackend_->numRuns() != 0) {
+  if (numSpillRuns() != 0) {
     prepareMerge();
   }
   pool_->release();
@@ -330,6 +419,9 @@ RowVectorPtr RadixSortBuffer::getOutput(vector_size_t maxOutputRows) {
   }
   if (result != nullptr) {
     outputRows_ += result->size();
+    if (outputRows_ == inputRows_) {
+      releaseBmReadReservation();
+    }
   }
   return result;
 }
@@ -550,11 +642,45 @@ std::optional<uint64_t> RadixSortBuffer::estimateOutputRowSize() const {
   return std::max<uint64_t>(bytes / rows, 1);
 }
 
+RadixSortBuffer::BmSpillCore* RadixSortBuffer::bmSpillCore() {
+  return spillBackend_ ? std::get_if<BmSpillCore>(&*spillBackend_) : nullptr;
+}
+
+void RadixSortBuffer::releaseBmReadReservation() {
+  if (auto* bm = bmSpillCore(); bm && bm->readPool()) {
+    bm->readPool()->release();
+  }
+}
+
 void RadixSortBuffer::ensureMergeFits() {
   if (!spillBackend_) {
     return;
   }
-  const auto targetIncrementBytes = spillBackend_->mergeReservationBytes();
+  if (auto* bm = bmSpillCore()) {
+    if (bm->numRuns() == 0) {
+      return;
+    }
+    // Return unused sort memory before reserving on the sibling BM leaf.
+    pool_->release();
+    if (run_->size() != 0) {
+      const bool reserved = bm->reserveMergeMemory(
+          /*hasMemoryRun=*/true, nonReclaimableSection_);
+      // Arbitration may already have spilled the resident run. Its new stream
+      // then needs a first block even if the previous reservation succeeded.
+      if (run_->size() != 0) {
+        if (reserved) {
+          return;
+        }
+        spillBuildingRun();
+      }
+      pool_->release();
+      bm->readPool()->release();
+    }
+    bm->reserveMergeMemory(/*hasMemoryRun=*/false, nonReclaimableSection_);
+    return;
+  }
+  const auto targetIncrementBytes =
+      std::get<FileSpillCore>(*spillBackend_).mergeReservationBytes();
   if (targetIncrementBytes == 0) {
     return;
   }
@@ -571,7 +697,7 @@ void RadixSortBuffer::ensureMergeFits() {
 
   LOG(WARNING) << "Failed to reserve " << succinctBytes(targetIncrementBytes)
                << " before preparing radix sort merge, spill runs: "
-               << spillBackend_->numRuns() << ", pool: " << pool_->name()
+               << numSpillRuns() << ", pool: " << pool_->name()
                << ", usage: " << succinctBytes(pool_->currentBytes())
                << ", reservation: " << succinctBytes(pool_->reservedBytes());
 }
@@ -750,7 +876,8 @@ void RadixSortBuffer::ensureInputFits(const VectorPtr& input) {
 
 void RadixSortBuffer::spill() {
   BOLT_CHECK_NOT_NULL(spillConfig_, "RadixSortBuffer spill requires config");
-  if (operatorCtx_ != nullptr) {
+  if (operatorCtx_ != nullptr &&
+      std::holds_alternative<FileSpillCore>(*spillBackend_)) {
     auto* spillConf = const_cast<common::SpillConfig*>(spillConfig_);
     operatorCtx_->adjustSpillCompressionKind(spillConf);
   }
@@ -759,6 +886,32 @@ void RadixSortBuffer::spill() {
     return;
   }
   spillBuildingRun();
+}
+
+size_t RadixSortBuffer::numSpillRuns() const {
+  return spillBackend_
+      ? std::visit(
+            [](const auto& backend) { return backend.numRuns(); },
+            *spillBackend_)
+      : 0;
+}
+
+RadixSortBuffer::SpillWriteResult RadixSortBuffer::writeSpillRun(
+    uint64_t beginRow,
+    bool outputStage) {
+  return std::visit(
+      [&](auto& backend) {
+        return backend.writeRun(*run_, beginRow, outputStage);
+      },
+      *spillBackend_);
+}
+
+std::vector<std::unique_ptr<RadixSortMergeStream>>
+RadixSortBuffer::openSpillStreams() {
+  auto meta = RadixSortSpillSectionMeta::create(
+      run_->keyLayout(), run_->payloadLayout().get());
+  return std::visit(
+      [&](auto& backend) { return backend.openStreams(meta); }, *spillBackend_);
 }
 
 void RadixSortBuffer::spillBuildingRun() {
@@ -803,7 +956,7 @@ void RadixSortBuffer::spillBuildingRun() {
     storedRows_ += runRows;
     storedBytes_ += runBytes;
 
-    write = spillBackend_->writeRun(*run_, 0, /*outputStage=*/false);
+    write = writeSpillRun(0, /*outputStage=*/false);
   }
   const auto runSortTimeUs = run_->metrics().sortTimeUs;
   run_->clear();
@@ -834,6 +987,7 @@ void RadixSortBuffer::spillBuildingRun() {
 void RadixSortBuffer::spillMemoryRun() {
   BOLT_CHECK(noMoreInput_, "Radix memory spill requires noMoreInput");
   if (run_->retainedBytes() == 0) {
+    releaseBmReadReservation();
     pool_->release();
     return;
   }
@@ -858,7 +1012,7 @@ void RadixSortBuffer::spillMemoryRun() {
   SpillWriteResult write;
   {
     MicrosecondTimer timer(&totalTimeUs);
-    write = spillBackend_->writeRun(*run_, begin, /*outputStage=*/true);
+    write = writeSpillRun(begin, /*outputStage=*/true);
   }
   const auto spilledRows = end - begin;
   if (merger_ != nullptr) {
@@ -894,12 +1048,13 @@ void RadixSortBuffer::spillMemoryRun() {
 void RadixSortBuffer::finishPendingOutputSpill() {
   BOLT_DCHECK(pendingSpillReaderBytes_.has_value());
   try {
+    if (auto* bm = bmSpillCore()) {
+      bm->reserveMergeMemory(/*hasMemoryRun=*/false, nonReclaimableSection_);
+    }
     if (merger_ == nullptr) {
       prepareMerge();
     } else {
-      auto streams =
-          spillBackend_->openStreams(RadixSortSpillSectionMeta::create(
-              run_->keyLayout(), run_->payloadLayout().get()));
+      auto streams = openSpillStreams();
       BOLT_CHECK_EQ(streams.size(), 1);
       merger_->finishMemoryReplacement(std::move(streams.front()));
     }
@@ -912,8 +1067,7 @@ void RadixSortBuffer::finishPendingOutputSpill() {
 }
 
 void RadixSortBuffer::prepareMerge() {
-  auto streams = spillBackend_->openStreams(RadixSortSpillSectionMeta::create(
-      run_->keyLayout(), run_->payloadLayout().get()));
+  auto streams = openSpillStreams();
   std::optional<size_t> memoryIndex;
   if (run_->size() > 0) {
     memoryIndex = streams.size();

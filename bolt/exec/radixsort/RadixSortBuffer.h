@@ -17,6 +17,8 @@
 #pragma once
 
 #include <optional>
+#include <string>
+#include <variant>
 #include <vector>
 
 #include <folly/Synchronized.h>
@@ -45,7 +47,8 @@ class RadixSortBuffer : public SortBufferBase {
       const common::SpillConfig* spillConfig = nullptr,
       uint64_t spillMemoryThreshold = 0,
       OperatorCtx* operatorCtx = nullptr,
-      tsan_atomic<bool>* nonReclaimableSection = nullptr);
+      tsan_atomic<bool>* nonReclaimableSection = nullptr,
+      std::shared_ptr<memory::bm::BufferManager> bufferManager = nullptr);
 
   ~RadixSortBuffer() override;
 
@@ -130,6 +133,37 @@ class RadixSortBuffer : public SortBufferBase {
     RadixSortSpillReadBufferCache readBufferCache_;
   };
 
+  class BmSpillCore {
+   public:
+    BmSpillCore(
+        std::shared_ptr<memory::bm::BufferManager> bufferManager,
+        folly::Synchronized<common::SpillStats>& stats);
+
+    size_t numRuns() const {
+      return runs_.size();
+    }
+
+    bool reserveMergeMemory(
+        bool hasMemoryRun,
+        tsan_atomic<bool>* nonReclaimableSection) const;
+
+    memory::MemoryPool* readPool() const {
+      return readPool_.get();
+    }
+
+    SpillWriteResult
+    writeRun(const RadixSortRun& run, uint64_t beginRow, bool outputStage);
+
+    std::vector<std::unique_ptr<RadixSortMergeStream>> openStreams(
+        const RadixSortSpillSectionMeta& meta);
+
+   private:
+    std::shared_ptr<memory::bm::BufferManager> bufferManager_;
+    std::shared_ptr<memory::MemoryPool> readPool_;
+    folly::Synchronized<common::SpillStats>& stats_;
+    std::vector<RadixSortBmSpillRun> runs_;
+  };
+
   struct OutputAdmissionEstimate {
     uint64_t outputGrowth{0};
     uint64_t scratchGrowth{0};
@@ -143,6 +177,10 @@ class RadixSortBuffer : public SortBufferBase {
 
   void ensureMergeFits();
 
+  BmSpillCore* bmSpillCore();
+
+  void releaseBmReadReservation();
+
   void ensureOutputFits(vector_size_t batchSize);
 
   void reserveOutputForCurrentState(vector_size_t batchSize);
@@ -152,6 +190,12 @@ class RadixSortBuffer : public SortBufferBase {
   bool canReuseOutput(vector_size_t batchSize) const;
 
   void spillBuildingRun();
+
+  size_t numSpillRuns() const;
+
+  SpillWriteResult writeSpillRun(uint64_t beginRow, bool outputStage);
+
+  std::vector<std::unique_ptr<RadixSortMergeStream>> openSpillStreams();
 
   void spillMemoryRun();
 
@@ -181,7 +225,7 @@ class RadixSortBuffer : public SortBufferBase {
   std::unique_ptr<RadixSortRun> run_;
   folly::Synchronized<common::SpillStats> stats_;
   // File readers borrow the backend's cache. Destroy the merger first.
-  std::optional<FileSpillCore> spillBackend_;
+  std::optional<std::variant<FileSpillCore, BmSpillCore>> spillBackend_;
   std::unique_ptr<RadixSortMerger> merger_;
   BufferPtr mergeKeyRows_;
   BufferPtr mergePayloadRows_;

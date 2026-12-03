@@ -112,6 +112,16 @@ OrderBy::OrderBy(
     }
   }
   if (useRadixSort) {
+    std::shared_ptr<memory::bm::BufferManager> bufferManager;
+    if (spillConfig_.has_value() &&
+        queryConfig.orderByRadixSortBmSpillEnabled()) {
+      bufferManager = driverCtx->bufferManager();
+      BOLT_USER_CHECK_NOT_NULL(
+          bufferManager,
+          "{} requires {}",
+          core::QueryConfig::kOrderByRadixSortBmSpillEnabled,
+          core::QueryConfig::kBufferManagerEnabled);
+    }
     sortBuffer_ = std::make_unique<radixsort::RadixSortBuffer>(
         outputType_,
         sortColumnIndices,
@@ -120,7 +130,8 @@ OrderBy::OrderBy(
         spillConfig_.has_value() ? &(spillConfig_.value()) : nullptr,
         operatorCtx_->driverCtx()->queryConfig().orderBySpillMemoryThreshold(),
         operatorCtx_.get(),
-        &nonReclaimableSection_);
+        &nonReclaimableSection_,
+        std::move(bufferManager));
   } else {
     auto hybridSortEnabled = driverCtx->queryConfig().hybridSortEnabled();
     auto scatteredModeEnabled =
