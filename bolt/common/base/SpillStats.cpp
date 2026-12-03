@@ -294,12 +294,20 @@ void updateGlobalSpillWriteStats(
     uint64_t spilledBytes,
     uint64_t flushTimeUs,
     uint64_t writeTimeUs) {
-  RECORD_METRIC_VALUE(kMetricSpillWritesCount);
-  RECORD_METRIC_VALUE(kMetricSpilledBytes, spilledBytes);
   RECORD_HISTOGRAM_METRIC_VALUE(kMetricSpillFlushTimeMs, flushTimeUs / 1'000);
   RECORD_HISTOGRAM_METRIC_VALUE(kMetricSpillWriteTimeMs, writeTimeUs / 1'000);
+  updateGlobalSpillWriteStatsBatch(1, spilledBytes, flushTimeUs, writeTimeUs);
+}
+
+void updateGlobalSpillWriteStatsBatch(
+    uint64_t writeCount,
+    uint64_t spilledBytes,
+    uint64_t flushTimeUs,
+    uint64_t writeTimeUs) {
+  RECORD_METRIC_VALUE(kMetricSpillWritesCount, writeCount);
+  RECORD_METRIC_VALUE(kMetricSpilledBytes, spilledBytes);
   auto statsLocked = localSpillStats().wlock();
-  ++statsLocked->spillWrites;
+  statsLocked->spillWrites += writeCount;
   statsLocked->spilledBytes += spilledBytes;
   statsLocked->spillFlushTimeUs += flushTimeUs;
   statsLocked->spillWriteTimeUs += writeTimeUs;

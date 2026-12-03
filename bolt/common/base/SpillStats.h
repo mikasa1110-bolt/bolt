@@ -159,6 +159,14 @@ void updateGlobalSpillWriteStats(
     uint64_t flushTimeUs,
     uint64_t writeTimeUs);
 
+/// Adds completed write totals. Per-write histograms require individual
+/// samples.
+void updateGlobalSpillWriteStatsBatch(
+    uint64_t writeCount,
+    uint64_t spilledBytes,
+    uint64_t flushTimeUs,
+    uint64_t writeTimeUs);
+
 /// Increment the spill memory bytes.
 void updateGlobalSpillMemoryBytes(uint64_t spilledInputBytes);
 

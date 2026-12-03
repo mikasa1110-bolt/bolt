@@ -33,6 +33,8 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <unordered_map>
+#include "bolt/common/base/Counters.h"
+#include "bolt/common/base/SpillStats.h"
 namespace bytedance::bolt {
 
 class StatsReporterTest : public testing::Test {
@@ -148,5 +150,30 @@ TEST_F(StatsReporterTest, trivialReporter) {
   EXPECT_EQ(1101, reporter->counterMap["key3"]);
   EXPECT_EQ(100, reporter->counterMap["key4"]);
 };
+
+TEST_F(StatsReporterTest, spillWriteBatch) {
+  folly::Singleton<BaseStatsReporter>::make_mock(
+      []() { return new TestReporter(); });
+  auto reporter = std::dynamic_pointer_cast<TestReporter>(
+      folly::Singleton<BaseStatsReporter>::try_get());
+  const auto before = common::globalSpillStats();
+
+  common::updateGlobalSpillWriteStatsBatch(3, 290, 12'000, 9'000);
+  const auto delta = common::globalSpillStats() - before;
+  EXPECT_EQ(delta.spillWrites, 3);
+  EXPECT_EQ(delta.spilledBytes, 290);
+  EXPECT_EQ(delta.spillFlushTimeUs, 12'000);
+  EXPECT_EQ(delta.spillWriteTimeUs, 9'000);
+  EXPECT_EQ(reporter->counterMap.at(kMetricSpillWritesCount.str()), 3);
+  EXPECT_EQ(reporter->counterMap.at(kMetricSpilledBytes.str()), 290);
+  EXPECT_EQ(reporter->counterMap.count(kMetricSpillFlushTimeMs.str()), 0);
+  EXPECT_EQ(reporter->counterMap.count(kMetricSpillWriteTimeMs.str()), 0);
+
+  common::updateGlobalSpillWriteStats(10, 2'000, 1'000);
+  EXPECT_EQ(reporter->counterMap.at(kMetricSpillWritesCount.str()), 4);
+  EXPECT_EQ(reporter->counterMap.at(kMetricSpilledBytes.str()), 300);
+  EXPECT_EQ(reporter->counterMap.at(kMetricSpillFlushTimeMs.str()), 2);
+  EXPECT_EQ(reporter->counterMap.at(kMetricSpillWriteTimeMs.str()), 1);
+}
 
 } // namespace bytedance::bolt
