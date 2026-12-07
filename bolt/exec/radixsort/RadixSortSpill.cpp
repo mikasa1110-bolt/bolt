@@ -851,6 +851,17 @@ class RadixSortBmSpillRunCore {
     BOLT_CHECK_NOT_NULL(block.handle);
     const auto blockBytes = block.handle->size();
     MicrosecondTimer readTimer(&spillReadTimeUs_);
+
+    // Prefetch the next block BEFORE Pin() so its disk I/O overlaps with both
+    // any remaining I/O wait and decompression of the current block, while
+    // keeping lookahead fixed at 1 block per stream to avoid queue bloat on
+    // bandwidth-saturated disks.
+    if (nextBlockIndex_ < blocks_.size()) {
+      const std::array<std::shared_ptr<memory::bm::BlockHandle>, 1> nextHandles{
+          blocks_[nextBlockIndex_].handle};
+      bufferManager_->Prefetch(nextHandles);
+    }
+
     const auto statsBefore = bufferManager_->stats();
     auto pinned = bufferManager_->Pin(block.handle);
     const auto statsAfter = bufferManager_->stats();
@@ -865,11 +876,6 @@ class RadixSortBmSpillRunCore {
             statsBefore.spillReadFutureWaitTimeUs
         : 0;
     block.handle.reset();
-    if (blockIndex + 1 < blocks_.size()) {
-      bufferManager_->Prefetch(
-          std::array<std::shared_ptr<memory::bm::BlockHandle>, 1>{
-              blocks_[blockIndex + 1].handle});
-    }
     auto view = decodeRadixSortBmSpillBlock(
         std::span<char>(pinned.Ptr(), blockBytes), block.size, meta_);
     currentHandle_ = std::move(pinned);

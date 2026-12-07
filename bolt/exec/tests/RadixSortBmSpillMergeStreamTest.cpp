@@ -372,5 +372,48 @@ TEST_F(
   });
 }
 
+TEST_F(
+    RadixSortBmSpillMergeStreamTest,
+    PrefetchesNextBlockBeforePinAndReleasesCleanly) {
+  runWithUring([&] {
+    auto dir = exec::test::TempDirectoryPath::create();
+    auto bm = makeBm(dir->getPath(), CompressionKind::kZstdFrame);
+    auto bmPool = bm->addOperatorPool("prefetch-before-pin");
+    auto run = makeRun(3);
+    std::vector<RadixSortBmSpillRun> runs;
+    size_t totalBlocks = 0;
+    uint64_t expectedInitialPinnedBytes = 0;
+    uint64_t expectedInitialPrefetchBytes = 0;
+    for (int i = 0; i < 2; ++i) {
+      auto result = RadixSortBmSpillWriter(bm, bmPool, packPool_.get(), 512)
+                        .writeRun(*run->storage(), run->payloadLayout().get());
+      ASSERT_GE(result.run.blocks.size(), 4u);
+      totalBlocks += result.run.blocks.size();
+      expectedInitialPinnedBytes += result.run.blocks[0].handle->size();
+      expectedInitialPrefetchBytes += result.run.blocks[1].handle->size();
+      runs.push_back(std::move(result.run));
+    }
+    const auto meta = metaFor(*run);
+    auto streams = makeRadixSortBmSpillMergeStreams(std::move(runs), meta, bm);
+    ASSERT_EQ(2u, streams.size());
+    // 1 startup Prefetch for block 0 of all runs + 1 lookahead Prefetch per
+    // stream issued before Pin(block 0), capping lookahead at exactly 1 block
+    // per stream.
+    EXPECT_EQ(3u, bm->stats().prefetchCount);
+    EXPECT_EQ(expectedInitialPinnedBytes, bm->stats().pinnedResidentBytes);
+    EXPECT_EQ(expectedInitialPrefetchBytes, bm->stats().prefetchingBytes);
+
+    RadixSortMerger merger(meta.keyLayout, std::move(streams));
+    auto snapshot = collectMergedSnapshot(
+        merger, meta, run->payloadLayout().get(), 180 * 2);
+    EXPECT_EQ(snapshot.keys.size(), 360u);
+    EXPECT_EQ(bm->stats().spillReadCount, totalBlocks);
+    EXPECT_EQ(bm->stats().liveBlocks, 0u);
+    EXPECT_EQ(bm->stats().prefetchingBytes, 0u);
+    EXPECT_EQ(bm->stats().pinnedResidentBytes, 0u);
+    EXPECT_EQ(bmPool->currentBytes(), 0);
+  });
+}
+
 } // namespace
 } // namespace bytedance::bolt::exec::radixsort::test
