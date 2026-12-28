@@ -1,5 +1,6 @@
 bolt_add_library(
   bolt_exec_bm
+  BmHashJoinBridge.cpp
   BmHashTable.cpp
   BmJoinStore.cpp
   BmJoinStoreReader.cpp
