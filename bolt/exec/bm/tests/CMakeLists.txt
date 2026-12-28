@@ -2,6 +2,7 @@ include(GoogleTest)
 
 add_executable(
   bolt_exec_bm_test
+  BmHashTableTest.cpp
   ../benchmarks/BmRowContainerBenchmarkCommon.cpp
   ../benchmarks/BmRowContainerBenchmarkProfiles.cpp
   BmRowContainerBenchmarkProfileTest.cpp
