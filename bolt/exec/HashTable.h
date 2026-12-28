@@ -37,6 +37,7 @@
 #include "bolt/common/base/RuntimeMetrics.h"
 #include "bolt/common/process/ProcessBase.h"
 #include "bolt/exec/HashTableSimd.h"
+#include "bolt/exec/JoinRowTypes.h"
 #include "bolt/exec/OneWayStatusFlag.h"
 #include "bolt/exec/RowContainer.h"
 #include "bolt/exec/VectorHasher.h"
@@ -213,6 +214,7 @@ class BaseHashTable {
   struct RowsIterator {
     int32_t hashTableIndex_{-1};
     RowContainerIterator rowContainerIterator_;
+    JoinRowRangeIterator joinRowRangeIterator_{0};
 
     void reset() {
       *this = {};
@@ -222,6 +224,7 @@ class BaseHashTable {
   struct NullKeyRowsIterator {
     bool initialized = false;
     char* nextHit;
+    JoinRowRangeIterator joinRowRangeIterator_{0};
   };
 
   /// Takes ownership of 'hashers'. These are used to keep key-level

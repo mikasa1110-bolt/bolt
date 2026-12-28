@@ -138,6 +138,7 @@ add_executable(
   HashJoinTest.cpp
   HashTableSimdJoinTest.cpp
   HashPartitionFunctionTest.cpp
+  JoinRowAccessTest.cpp
   HashTableTest.cpp
 )
 
