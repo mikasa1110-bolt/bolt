@@ -69,6 +69,8 @@
 #include "bolt/exec/Unnest.h"
 #include "bolt/exec/Values.h"
 #include "bolt/exec/Window.h"
+#include "bolt/exec/bm/BmHashBuild.h"
+#include "bolt/exec/bm/BmHashProbe.h"
 #if defined BOLT_HAS_TORCH && BOLT_HAS_TORCH == 1
 #include "bolt/torch/Operator.h"
 #include "bolt/torch/PlanNode.h"
@@ -309,6 +311,10 @@ uint32_t maxDriversForConsumer(
 uint32_t maxDrivers(
     const DriverFactory& driverFactory,
     const core::QueryConfig& queryConfig) {
+  if (driverFactory.hasBmHashBuildConsumer ||
+      !driverFactory.bmHashJoinBridges.empty()) {
+    return 1;
+  }
   uint32_t count = maxDriversForConsumer(driverFactory.consumerNode);
   if (count == 1) {
     return count;
@@ -460,6 +466,56 @@ void LocalPlanner::plan(
   if (planFragment.isGroupedExecution()) {
     determineGroupedExecutionPipelines(planFragment, *driverFactories);
     markMixedJoinBridges(*driverFactories);
+  }
+
+  const bool allowBmHashJoin = !planFragment.isGroupedExecution() &&
+      !morselDriven && !queryConfig.morselDrivenEnabled();
+  if (allowBmHashJoin) {
+    auto hasMultiPartitionLocalExchange = [](const DriverFactory& f) {
+      for (const auto& node : f.planNodes) {
+        if (auto localPartition =
+                std::dynamic_pointer_cast<const core::LocalPartitionNode>(
+                    node)) {
+          if (localPartition->numPartitions() > 1) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    for (auto& factory : *driverFactories) {
+      for (const auto& planNode : factory->planNodes) {
+        auto joinNode =
+            std::dynamic_pointer_cast<const core::HashJoinNode>(planNode);
+        if (!joinNode || !bm::canUseBmHashJoin(joinNode, queryConfig)) {
+          continue;
+        }
+        DriverFactory* buildFactory = nullptr;
+        for (auto& otherFactory : *driverFactories) {
+          if (otherFactory->consumerNode == joinNode) {
+            buildFactory = otherFactory.get();
+            break;
+          }
+        }
+        BOLT_CHECK_NOT_NULL(buildFactory);
+        // BM Hash Join forces single-driver execution (1 LocalExchangeQueue);
+        // fall back to Legacy when an explicit multi-partition LocalPartition
+        // requires numPartitions() > 1 queues.
+        if (hasMultiPartitionLocalExchange(*factory) ||
+            hasMultiPartitionLocalExchange(*buildFactory)) {
+          continue;
+        }
+        auto bridge = std::make_shared<bm::BmHashJoinBridge>();
+        bridge->start();
+        factory->bmHashJoinBridges.emplace(joinNode->id(), bridge);
+        buildFactory->hasBmHashBuildConsumer = true;
+        buildFactory->operatorSupplier =
+            [joinNode, bridge](int32_t operatorId, DriverCtx* ctx) {
+              return std::make_unique<bm::BmHashBuild>(
+                  operatorId, ctx, joinNode, bridge);
+            };
+      }
+    }
   }
 
   // Determine number of drivers for each pipeline.
@@ -754,7 +810,17 @@ std::shared_ptr<Driver> DriverFactory::createDriver(
     } else if (
         auto joinNode =
             std::dynamic_pointer_cast<const core::HashJoinNode>(planNode)) {
-      operators.push_back(std::make_unique<HashProbe>(id, ctx.get(), joinNode));
+      if (auto it = bmHashJoinBridges.find(joinNode->id());
+          it != bmHashJoinBridges.end()) {
+        operators.push_back(std::make_unique<bm::BmHashProbe>(
+            id,
+            ctx.get(),
+            joinNode,
+            std::static_pointer_cast<bm::BmHashJoinBridge>(it->second)));
+      } else {
+        operators.push_back(
+            std::make_unique<HashProbe>(id, ctx.get(), joinNode));
+      }
     } else if (
         auto joinNode =
             std::dynamic_pointer_cast<const core::NestedLoopJoinNode>(
@@ -994,6 +1060,9 @@ std::vector<core::PlanNodeId> DriverFactory::needsHashJoinBridges() const {
   for (const auto& planNode : planNodes) {
     if (auto joinNode =
             std::dynamic_pointer_cast<const core::HashJoinNode>(planNode)) {
+      if (bmHashJoinBridges.contains(joinNode->id())) {
+        continue;
+      }
       // Grouped execution pipelines should not create cross-mode bridges.
       if (!groupedExecution ||
           !mixedExecutionModeHashJoinNodeIds.contains(joinNode->id())) {

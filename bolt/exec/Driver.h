@@ -29,6 +29,7 @@
  */
 
 #pragma once
+#include <folly/container/F14Map.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/futures/Future.h>
 #include <folly/portability/SysSyscall.h>
@@ -53,6 +54,7 @@ namespace bytedance::bolt::exec {
 
 class Driver;
 class ExchangeClient;
+class JoinBridge;
 class LocalExchangeQueue;
 class Operator;
 struct OperatorStats;
@@ -634,6 +636,12 @@ struct DriverFactory {
   folly::F14FastSet<core::PlanNodeId> mixedExecutionModeHashJoinNodeIds;
   /// Same as 'mixedExecutionModeHashJoinNodeIds' but for Nested Loop Joins.
   folly::F14FastSet<core::PlanNodeId> mixedExecutionModeNestedLoopJoinNodeIds;
+  /// Bridges owned by LocalPlanner for single-driver BM hash joins in this
+  /// pipeline, keyed by HashJoinNode id.
+  folly::F14FastMap<core::PlanNodeId, std::shared_ptr<JoinBridge>>
+      bmHashJoinBridges;
+  /// True when this pipeline feeds a single-driver BM hash build consumer.
+  bool hasBmHashBuildConsumer{false};
 
   std::shared_ptr<Driver> createDriver(
       std::unique_ptr<DriverCtx> ctx,

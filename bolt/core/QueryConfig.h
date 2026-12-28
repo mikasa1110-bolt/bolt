@@ -280,6 +280,10 @@ class QueryConfig {
   static constexpr const char* kBmStreamingWindowBuildEnabled =
       "bm_streaming_window_build_enabled";
 
+  /// Enables BufferManager-backed single-driver HashJoin build and probe when
+  /// buffer_manager_enabled is also true.
+  static constexpr const char* kBmHashJoinEnabled = "bm_hash_join_enabled";
+
   /// Aggregation spilling flag, only applies if "spill_enabled" flag is set.
   static constexpr const char* kAggregationSpillEnabled =
       "aggregation_spill_enabled";
@@ -1199,6 +1203,10 @@ class QueryConfig {
 
   bool bmStreamingWindowBuildEnabled() const {
     return get<bool>(kBmStreamingWindowBuildEnabled, false);
+  }
+
+  bool bmHashJoinEnabled() const {
+    return get<bool>(kBmHashJoinEnabled, false);
   }
 
   config::AB_MODE spillUringEnabled() const {

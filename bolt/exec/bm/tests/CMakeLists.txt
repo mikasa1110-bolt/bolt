@@ -5,6 +5,8 @@ add_executable(
   BmBuildStagesTest.cpp
   BmHashBuildTest.cpp
   BmHashJoinBridgeTest.cpp
+  BmHashJoinE2ETest.cpp
+  BmHashJoinFuzzTest.cpp
   BmHashProbeTest.cpp
   BmHashTableTest.cpp
   BmJoinSpillerTest.cpp
