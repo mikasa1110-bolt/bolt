@@ -1,6 +1,9 @@
 bolt_add_library(
   bolt_exec_bm
   BmHashTable.cpp
+  BmJoinStore.cpp
+  BmJoinStoreReader.cpp
+  BmJoinStoreReclaimer.cpp
   BmContainerRowSerde.cpp
   BmRowContainer.cpp
   BmRowContainerBatch.cpp
