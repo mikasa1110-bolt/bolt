@@ -83,3 +83,15 @@ target_link_libraries(
     bolt_testutils
     pthread
 )
+
+add_executable(bolt_exec_bm_hash_join_benchmark BmHashJoinBenchmark.cpp)
+
+target_compile_features(bolt_exec_bm_hash_join_benchmark PRIVATE cxx_std_20)
+
+target_link_libraries(
+  bolt_exec_bm_hash_join_benchmark
+  PRIVATE
+    bolt_testutils
+    ${FOLLY_BENCHMARK}
+    pthread
+)
