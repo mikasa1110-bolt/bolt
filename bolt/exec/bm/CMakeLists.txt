@@ -5,6 +5,9 @@ bolt_add_library(
   BmJoinStore.cpp
   BmJoinStoreReader.cpp
   BmJoinStoreReclaimer.cpp
+  BmRestoreBuild.cpp
+  detail/BmHashBuildCommon.cpp
+  detail/BmKeyDedup.cpp
   BmContainerRowSerde.cpp
   BmRowContainer.cpp
   BmRowContainerBatch.cpp
