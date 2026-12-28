@@ -3,6 +3,7 @@ include(GoogleTest)
 add_executable(
   bolt_exec_bm_test
   BmBuildStagesTest.cpp
+  BmHashBuildTest.cpp
   BmHashJoinBridgeTest.cpp
   BmHashTableTest.cpp
   BmJoinSpillerTest.cpp
